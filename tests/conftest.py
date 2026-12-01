@@ -36,10 +36,49 @@ def small_comparables():
     return [1_000_000, 1_200_000, 1_100_000]
 
 
+def _ensure_reference_cases():
+    """Restore the ignored prosecution fixture if it is absent.
+
+    prosecuted_cases.json is deliberately untracked (see .gitignore); CI
+    restores it via scripts/restore_reference_cases.py before running the
+    suite. A local checkout has no such step, so the fixture restores the
+    same tracked git blob itself before the first DOJ test runs. This keeps
+    a fresh clone's `pytest tests/` green without manual setup.
+    """
+    import subprocess
+
+    root = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
+    cases_path = os.path.join(root, 'prosecuted_cases.json')
+    if not os.path.exists(cases_path):
+        blob = 'b0043dca177daffb6bce8c05363efba617ce31d4'
+        try:
+            raw = subprocess.check_output(
+                ['git', 'cat-file', 'blob', blob], cwd=root
+            )
+        except (subprocess.CalledProcessError, FileNotFoundError) as e:
+            raise RuntimeError(
+                "prosecuted_cases.json is missing and the tracked git blob "
+                f"({blob}) could not be read. Run "
+                "scripts/restore_reference_cases.py from the repo root, or "
+                "restore the file manually, then re-run the suite."
+            ) from e
+        data = json.loads(raw)
+        if not data.get('cases') or not all(
+            'case_id' in c and 'markup_pct' in c for c in data['cases']
+        ):
+            raise RuntimeError(
+                "Reference-case blob does not carry the required schema "
+                "(case_id, markup_pct); refusing to write a bad fixture."
+            )
+        with open(cases_path, 'wb') as f:
+            f.write(raw)
+    return cases_path
+
+
 @pytest.fixture
 def doj_cases():
     """Load DOJ prosecuted cases."""
-    cases_path = os.path.join(os.path.dirname(__file__), '..', 'prosecuted_cases.json')
+    cases_path = _ensure_reference_cases()
     with open(cases_path) as f:
         return json.load(f)['cases']
 
