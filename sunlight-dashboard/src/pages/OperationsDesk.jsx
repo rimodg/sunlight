@@ -2,7 +2,7 @@ import {humanApiError} from './apiErrors';
 import {useCallback,useEffect,useRef,useState} from 'react';
 import './OperationsDesk.css';
 import ProcurementEngineEvidence from './ProcurementEngineEvidence';
-import GuidedRecord from './GuidedRecord';
+import GuidedRecord from './GuidedRecord.jsx';
 
 const labels={shortfall:'Measured shortfall',matched:'Reported values match',overage:'Reported overage',missing_observation:'Observation missing',not_comparable:'Not comparable',not_due:'Not due yet',awaiting_due_observation:'Deadline observation needed'};
 const time=value=>value?new Date(value).toLocaleString():'No submission';

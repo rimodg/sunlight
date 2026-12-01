@@ -6,7 +6,7 @@ import atlas from 'world-atlas/countries-110m.json';
 import MonetaryAtlas from './MonetaryAtlas';
 import {aidLinks,compactUSD,monetaryRows,totalBasis} from './moneyAtlas';
 import ProcurementTotals from './ProcurementTotals';
-import PublicProcurement from './PublicProcurement';
+import PublicProcurement from './PublicProcurement.jsx';
 import CountryDirectory from './CountryDirectory';
 import MaterialContributions from './MaterialContributions';
 import FlowCanvas from './FlowCanvas';
