@@ -6,11 +6,11 @@
 
 # ── API surface ────────────────────────────────────────────────────────
 # Required to serve any endpoint.
-fastapi>=0.104.0
-uvicorn[standard]>=0.24.0
+fastapi>=0.141.1
+uvicorn[standard]>=0.52.4
 pydantic>=2.5.0
-httpx>=0.25.0
-certifi>=2023.0.0
+httpx>=0.28.1
+certifi>=2026.7.22
 
 # ── Statistical core ──────────────────────────────────────────────────
 # REQUIRED. numpy is reachable from both DOJ validators
@@ -23,7 +23,7 @@ certifi>=2023.0.0
 # but could NOT run the DOJ regression — so a receiving institution following
 # the handover instruction to re-confirm 33.3/100/9.0/0.746/129.2 on its own
 # machine would have hit an ImportError instead of a number.
-numpy>=1.24.0
+numpy>=2.5.2
 
 # ── Extended analysis ─────────────────────────────────────────────────
 # Not reachable from api.py or the DOJ validators. Required by the deeper
@@ -36,7 +36,7 @@ networkx>=3.0
 # Required only to INGEST new data, not to analyse what is already ingested.
 # A deployment fed by an existing corpus does not need these.
 requests>=2.31.0
-pdfplumber>=0.10.0
+pdfplumber>=0.11.10
 
 # ── Optional — PDF case packet generation ─────────────────────────────
 # Required only by code/evidence_packet.py build_pdf(). The module imports
