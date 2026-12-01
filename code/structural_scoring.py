@@ -514,7 +514,7 @@ class SubScore:
     name: str
     score: Optional[float]          # None when INDETERMINATE — never 0.0
     raw_weight: float
-    denominator: int
+    denominator: float
     determinate: bool = True
     status: str = STATUS_DETERMINATE
     reason: str = ""
@@ -542,20 +542,88 @@ class SubScore:
         }
 
 
-def _layer_rule_counts() -> Dict[str, int]:
-    """How many rules each engine layer contains. The sub-score denominator.
+# The synthetic feature dict used to probe each rule's edge output.
+#
+# The denominator derivation below needs to know which edge types each rule
+# can emit, and the only self-correcting way to learn that is to execute the
+# rule's edges() function. Conditions do not need to hold — edges() is a pure
+# formatting function of the feature dict — but the values must be complete
+# enough that no edge formatter raises. This dict maximally triggers every
+# rule's formatting path: direct award, single bidder, duplicate suppliers at
+# one address, award double the tender, fiscal year-end award date, and a
+# supplier-country mismatch against the contract country.
+_PROBE_FIELDS: Dict[str, Any] = {
+    "procurement_method": "direct",
+    "tender_value": 500_000,
+    "award_value": 1_000_000,
+    "currency": "USD",
+    "number_of_tenderers": 0,
+    "buyer_name": "BUY",
+    "supplier_name": "SUP",
+    "suppliers": [
+        {"name": "S1", "address": {"streetAddress": "x",
+                                    "countryName": "france"}},
+        {"name": "S2", "address": {"streetAddress": "x",
+                                    "countryName": "france"}},
+    ],
+    "supplier_count": 2,
+    "supplier_ids": ["A", "A"],
+    "supplier_addresses": ["x", "x"],
+    "supplier_countries": ["france"],
+    "country_code": "us",
+    "award_month": 9,
+    "award_day": 29,
+    "has_review_body": False,
+    "sector": "goods",
+    "award_date": "2024-09-29",
+    "parties": [],
+    "tender": {},
+    "award": {},
+}
 
-    Read from the live registry rather than hardcoded, so adding a rule
-    changes the normalisation automatically instead of silently skewing it.
+# Contribution weight each edge type can contribute to its layer total.
+# REMOVES is a contradiction (severity high, weight 1.0); SEEKS is an
+# unproven dependency (severity medium, weight 0.5). Every other edge type
+# is either exculpatory (VERIFIES) or structural context (BOUNDS,
+# EXPRESSES) and cannot contribute to a risk sub-score, so it carries no
+# weight in the denominator either.
+_EDGE_WEIGHT: Dict[str, float] = {
+    "REMOVES": 1.0,
+    "SEEKS": 0.5,
+}
+
+
+def _contradiction_capable_layer_weights() -> Dict[str, float]:
+    """Total scorable weight each engine layer can contribute.
+
+    Replaces the old rule-count denominator, which normalised every sub-score
+    against ALL rules in the layer — including exculpatory VERIFIES rules and
+    structural BOUNDS/EXPRESSES edges that can never raise a finding. With
+    only 7 of 16 rules able to emit REMOVES, the maximum achievable composite
+    was 0.4167 against a 0.6 RED cutoff: RED was mathematically unreachable,
+    the band at absolute maximum structural failure was YELLOW. That defect
+    is documented in SUNLIGHT_READINESS_ASSESSMENT.md §3.1.
+
+    The denominator is now the total severity weight the layer's rules can
+    contribute, derived by executing each rule's edges() against the probe
+    dict and classifying by edge type. Self-correcting: if a rule's edge type
+    changes, the denominator follows without a manual update here.
     """
     try:
         from tca_rules import RULES
     except ImportError:
         return {}
-    counts: Dict[str, int] = {}
+    weights: Dict[str, float] = {}
     for r in RULES:
-        counts[r.layer] = counts.get(r.layer, 0) + 1
-    return counts
+        try:
+            edges = r.edges(_PROBE_FIELDS)
+        except Exception:  # noqa: BLE001 — an unprobeable rule is skipped, not fatal
+            continue
+        for e in edges or []:
+            w = _EDGE_WEIGHT.get(e.get("type", ""))
+            if w:
+                weights[r.layer] = weights.get(r.layer, 0.0) + w
+    return weights
 
 
 def compute_sub_scores(
@@ -565,24 +633,25 @@ def compute_sub_scores(
 ) -> Dict[str, SubScore]:
     """Four sub-scores from attributed findings.
 
-    Each is the weighted share of its layers' rule set that fired:
+    Each is the weighted share of its layers' scorable rule weight that fired:
 
         raw_weight = sum of contribution weights of fired findings
-        denominator = number of rules registered in those layers
+        denominator = total weight the layer's rules can contribute
         score = min(1.0, raw_weight / denominator)
 
-    The denominator counts every rule in the layer, including the exculpatory
-    ones (an oversight body being present, an award matching its tender).
-    That makes the scale conservative — a layer cannot reach 1.0 unless
-    effectively all of its rules fire as contradictions — and conservative is
-    the correct direction for an instrument whose output triggers
-    investigations.
+    The denominator counts only rules that can actually raise a finding
+    (REMOVES contradictions at weight 1.0, SEEKS unproven dependencies at
+    weight 0.5), derived by executing each rule's edge function. Exculpatory
+    and structural-context rules are excluded from the denominator because
+    they can never contribute to the numerator: including them made the
+    scale conservative past its own alarm threshold, and RED unreachable
+    (SUNLIGHT_READINESS_ASSESSMENT.md §3.1).
     """
-    counts = layer_counts if layer_counts is not None else _layer_rule_counts()
+    weights = layer_counts if layer_counts is not None else _contradiction_capable_layer_weights()
     out: Dict[str, SubScore] = {}
 
     for name, layers in SUBSCORE_LAYERS.items():
-        denominator = sum(counts.get(layer, 0) for layer in layers)
+        denominator = sum(weights.get(layer, 0) for layer in layers)
         scored: List[ScoredFinding] = []
         raw = 0.0
 
