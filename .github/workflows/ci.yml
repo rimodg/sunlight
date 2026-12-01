@@ -18,15 +18,16 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12.14"
           cache: pip
       - name: Install exact runtime, without dependency resolution
-        run: python -m pip install --no-deps --only-binary=:all: -r requirements.lock
+        run: |
+          python -m pip install --no-deps --only-binary=:all: -r requirements.lock
       - name: Run offline watch and service simulations
         env:
           SUNLIGHT_OFFLINE: "1"
@@ -43,16 +44,17 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # 3.11 is the container's interpreter, 3.14 is the development
-        # machine's. The determinism claim must hold on both, on an OS
-        # that is not the development machine.
-        python: ["3.11", "3.14"]
+        # 3.12 is the service pin (exact lock 3.12.14) and the container's
+        # interpreter; 3.14 is the development machine's. The determinism
+        # claim must hold on both, on an OS that is not the development
+        # machine.
+        python: ["3.12", "3.14"]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python }}
           cache: pip
@@ -74,9 +76,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.14"
           cache: pip
@@ -123,11 +125,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.14"
           cache: pip
@@ -151,8 +153,8 @@ jobs:
     name: Evidence workspace build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: '24'
           cache: npm

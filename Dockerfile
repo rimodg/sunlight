@@ -13,7 +13,7 @@ RUN npm run build -- --base=/watch/
 # ============================================================================
 # Stage 1: Builder - Install dependencies
 # ============================================================================
-FROM python:3.11-slim AS builder
+FROM python:3.12-slim AS builder
 
 WORKDIR /build
 
@@ -27,7 +27,7 @@ RUN pip install --no-cache-dir --user -r requirements.txt
 # ============================================================================
 # Stage 2: Runtime - Minimal production image
 # ============================================================================
-FROM python:3.11-slim
+FROM python:3.12-slim
 
 # Security: Create non-root user for running the application
 RUN groupadd -r sunlight && useradd -r -g sunlight -u 1000 sunlight
