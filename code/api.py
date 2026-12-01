@@ -59,7 +59,7 @@ from sunlight_core import (
     GateVerdict,
     ExecutionMode,
 )
-from jurisdiction_profile import US_FEDERAL, UK_CENTRAL_GOVERNMENT, JurisdictionProfile
+from jurisdiction_profile import US_FEDERAL, UK_CENTRAL_GOVERNMENT, JurisdictionProfile, PROFILES as _JP_PROFILES
 from global_parameters import MJPIS_DRAFT_V0, list_global_parameters, get_global_parameters
 from evg import gate as evg_gate
 from tca_rules import TCAGraphRuleEngineAdapter
@@ -70,6 +70,11 @@ from sunlight_logging import get_logger
 from ingestion_quality import assess_ingestion_quality, input_mapping_gaps
 from analysis_receipt import build_receipt, content_digest, source_manifest
 from access_gate import configure_access_gate
+from build_identity import runtime_identity, version_label
+
+# Freeze executed build identity at process startup. A bad packaged manifest
+# refuses startup rather than attributing changed code to an old revision.
+_RUNNING_BUILD_IDENTITY = runtime_identity()
 
 # SUNLIGHT Side 2 imports
 from delivery_schema import (
@@ -502,6 +507,8 @@ class VersionResponse(BaseModel):
     mjpis_version: str
     profiles: List[str]
     api_version: str = "v1"
+    git_commit: Optional[str] = None
+    build: Dict[str, Any] = Field(default_factory=dict)
 
 
 class ProfileListResponse(BaseModel):
@@ -583,6 +590,11 @@ app.include_router(offline_workspace_router)
 # Module-level calibration store instance (shared across all requests)
 calibration_store = EmpiricalCalibrationStore(base_dir="calibration")
 
+# The organizational watch is a read-only view of an external operator journal.
+# Importing this router does not start a scheduler, capture data or enable a model.
+from watch_api import router as watch_ledger_router
+app.include_router(watch_ledger_router)
+
 
 # ═══════════════════════════════════════════════════════════════════════════
 # INPUT FORMAT ADAPTER REGISTRY
@@ -598,11 +610,15 @@ _input_registry = build_default_registry()
 # ═══════════════════════════════════════════════════════════════════════════
 
 
-# Registry of available jurisdiction profiles
-_PROFILE_REGISTRY: Dict[str, JurisdictionProfile] = {
-    "us_federal": US_FEDERAL,
-    "uk_central_government": UK_CENTRAL_GOVERNMENT,
-}
+# Registry of available jurisdiction profiles.
+#
+# Delegated to jurisdiction_profile.PROFILES so that every profile
+# registered there (us_federal, uk_central_government, wb_int,
+# france_pnf, and any future addition) is automatically available
+# through the API without a separate manual registry update here.
+# The _JP_PROFILES import at the top of this module triggers the
+# registration side-effects in jurisdiction_profile at import time.
+_PROFILE_REGISTRY: Dict[str, JurisdictionProfile] = _JP_PROFILES
 
 
 def get_profile(profile_name: str) -> JurisdictionProfile:
@@ -680,7 +696,7 @@ def structural_result_to_findings(dossier: ContractDossier) -> Optional[Structur
     if dossier.structure is None:
         return None
 
-    # Convert contradictions to Contradiction models.
+    # Convert contradictions and unproven dependencies to Contradiction models.
     #
     # SEVERITY IS DERIVED, and derived from the graph rather than invented.
     # The registry carries no severity field, so rather than author per-rule
@@ -688,8 +704,15 @@ def structural_result_to_findings(dossier: ContractDossier) -> Optional[Structur
     # a contradiction is a REMOVES edge (the structure actively conflicts) and
     # an unproven dependency is a SEEKS edge (a required relationship is not
     # evidenced). Those are engine facts, not editorial judgement.
+    #
+    # Unproven (SEEKS/medium) findings are included alongside contradictions
+    # so that structural_scoring.score_findings receives them and the
+    # medium-weight scoring path is exercised (§3.1 fix).
     contradictions = [
         _build_contradiction(c, "high") for c in dossier.structure.contradictions
+    ]
+    unproven = [
+        _build_contradiction(u, "medium") for u in dossier.structure.unproven
     ]
 
     # Convert feedback traps to string descriptions
@@ -698,7 +721,7 @@ def structural_result_to_findings(dossier: ContractDossier) -> Optional[Structur
     return StructuralFindings(
         confidence=dossier.structure.confidence,
         verdict=dossier.structure.verdict.value,  # Convert enum to string
-        contradictions=contradictions,
+        contradictions=contradictions + unproven,
         feedback_traps=feedback_traps,
     )
 
@@ -724,20 +747,9 @@ def create_analysis_pipeline(profile: JurisdictionProfile) -> SunlightPipeline:
     )
 
 
-def get_git_commit() -> str:
-    """Get current git commit hash if available."""
-    try:
-        result = subprocess.run(
-            ["git", "rev-parse", "--short", "HEAD"],
-            capture_output=True,
-            text=True,
-            timeout=2,
-        )
-        if result.returncode == 0:
-            return result.stdout.strip()
-    except (FileNotFoundError, subprocess.TimeoutExpired):
-        pass
-    return "unknown"
+def get_git_commit() -> Optional[str]:
+    """The startup revision, if known. A source fingerprint is not a Git commit."""
+    return _RUNNING_BUILD_IDENTITY["git_commit"]
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -1126,13 +1138,15 @@ async def version():
     and list of registered jurisdiction profiles.
     """
     git_commit = get_git_commit()
-    sunlight_version = f"4.0.0+{git_commit}"
+    sunlight_version = version_label(_RUNNING_BUILD_IDENTITY)
 
     return VersionResponse(
         sunlight_version=sunlight_version,
         mjpis_version=MJPIS_DRAFT_V0.version,
         profiles=list_profiles(),
         api_version="v1",
+        git_commit=git_commit,
+        build=dict(_RUNNING_BUILD_IDENTITY),
     )
 
 

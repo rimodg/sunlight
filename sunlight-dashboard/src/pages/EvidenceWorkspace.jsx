@@ -180,6 +180,7 @@ export default function EvidenceWorkspace() {
     </header>
     <main className="ev-main">
       <nav className="ev-tabs" aria-label="Workspace sections">
+        <a href="/watch-engine/ui">Subject ledger and watch health</a>
         {[['review', 'Global watch'], ['queue','Review queue'], ['money','Monetary atlas'], ['connections','Flow tracking'], ['delivery','Delivery assurance'], ['research', 'Investigate'], ['operations', 'Records & review'], ['method', 'Method & interpretation'], ['assurance', 'Capabilities & readiness']].map(([id, label]) => <button key={id} aria-pressed={tab === id} onClick={() => setTab(tab===id?'review':id)}><span aria-hidden="true" className="ev-tool-symbol">{{review:'◎',queue:'☷',money:'＄',connections:'⇄',delivery:'⇢',research:'⌕',operations:'▤',method:'≡',assurance:'◈'}[id]}</span>{label}</button>)}
         <button aria-pressed={deskPanel === 'register'} onClick={() => {setTab('review');setDeskPanel(tab === 'review' && deskPanel === 'register' ? null : 'register')}}>Session record register</button>
         <button aria-pressed={deskPanel === 'inspector'} onClick={() => {setTab('review');setDeskPanel(tab === 'review' && deskPanel === 'inspector' ? null : 'inspector')}}>Session evidence inspector</button>

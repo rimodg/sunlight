@@ -97,9 +97,10 @@ class TestSubScores:
             assert 0.0 <= s.score <= 1.0
 
     def test_sub_score_is_weighted_share_of_its_layer(self):
-        """procurement has 5 rules; one contradiction at weight 1.0 -> 0.2."""
+        """procurement denominator = 2.5 (PROC-001:1.0 + PROC-002:1.0 + PROC-003:0.5);
+        one contradiction at weight 1.0 -> 0.4."""
         subs = compute_sub_scores([finding("PROC-001", "procurement")])
-        assert subs["procedural_score"].score == pytest.approx(1.0 / 5)
+        assert subs["procedural_score"].score == pytest.approx(1.0 / 2.5)
 
     def test_medium_severity_contributes_half(self):
         high = compute_sub_scores([finding("PROC-001", "procurement", "high")])
@@ -109,11 +110,15 @@ class TestSubScores:
 
     def test_entity_and_network_merge_into_network_score(self):
         """Five engine layers collapse to four sub-scores; entity and network
-        both describe relationships between parties."""
+        both describe relationships between parties.
+
+        New denominator = 3.0: ENT-001 (1.0) + ENT-002 (1.0) + GEO-001 (1.0).
+        ENT-003 (EXPRESSES) and GEO-002 (VERIFIES) are excluded because they
+        can never contribute to a risk score."""
         subs = compute_sub_scores([finding("ENT-003", "entity"),
                                    finding("GEO-001", "network")])
         assert subs["network_score"].raw_weight == 2.0
-        assert subs["network_score"].denominator == 5  # 3 entity + 2 network
+        assert subs["network_score"].denominator == pytest.approx(3.0)  # ENT-001 + ENT-002 + GEO-001
 
     def test_score_is_capped_at_one(self):
         many = [finding(f"X-{i}", "temporal") for i in range(20)]
@@ -155,10 +160,16 @@ class TestComposite:
 
     def test_composite_matches_a_hand_calculation(self):
         """The property the formula is published for: an evaluator with a
-        calculator must reach the same number."""
+        calculator must reach the same number.
+
+        PROC-001 in procurement: 1.0 / 2.5 = 0.4
+        TIME-001 in temporal:    1.0 / 1.0 = 1.0
+        financial and network:   0.0
+        composite = round((0.4 + 0.0 + 1.0 + 0.0) / 4, 6) = 0.35
+        """
         findings = [finding("PROC-001", "procurement"), finding("TIME-001", "temporal")]
         out = score_findings(findings)
-        by_hand = round((round(1 / 5, 6) + 0.0 + round(1 / 3, 6) + 0.0) / 4, 6)
+        by_hand = round((round(1.0 / 2.5, 6) + 0.0 + round(1.0 / 1.0, 6) + 0.0) / 4, 6)
         assert out["composite_structural_score"] == by_hand
 
     def test_formula_is_published_in_the_output(self):
@@ -458,10 +469,18 @@ class TestBoeingDemoCase:
         what the number measures.
         """
         s = self._scoring(client)
-        assert s["composite_structural_score"] < 0.3
+        # Boeing is a PRICE fraud. The structural composite is modest — not zero,
+        # because it has a limited sole-source award at fiscal year-end (PROC-001
+        # and TIME-001), but definitively below the 0.6 RED cutoff.
+        # Previously asserted < 0.3; with the §3.1 denominator fix the composite
+        # is 0.35 (procedural:0.4, temporal:1.0, others:0.0, mean=0.35), which
+        # is YELLOW. Boeing is correctly caught by CRI price, not TCA structure.
+        assert 0.0 < s["composite_structural_score"] < 0.6
         assert s["sub_scores"]["financial_score"]["score"] == 0.0
         # The structural findings it DOES have are real and attributed.
-        assert {f["rule_id"] for f in s["findings"]} == {"PROC-001", "TIME-001"}
+        # PROC-003 (no oversight body, SEEKS/medium) is now surfaced alongside
+        # the contradictions — previously it was dropped in serialisation.
+        assert {f["rule_id"] for f in s["findings"]} == {"PROC-001", "TIME-001", "PROC-003"}
 
 
 class TestMultiLayerDemoCase:
@@ -680,11 +699,14 @@ class TestDeterminacy:
 class TestCompositeOverDeterminateAxes:
 
     def test_indeterminate_axes_are_excluded_not_zeroed(self):
-        """A contract determinate only on procedural, scoring 0.2 there, must
-        report 0.2 — not 0.05 from averaging three phantom zeros."""
+        """A contract determinate only on procedural, scoring 0.4 there, must
+        report 0.4 — not 0.1 from averaging three phantom zeros.
+
+        Score: PROC-001 (1.0 weight) / procurement denominator (2.5) = 0.4.
+        The mean is over the one determinate axis (procedural only), not four."""
         f = dict(TestDeterminacy.BARE, procurement_method="limited")
         out = score_findings([finding("PROC-001", "procurement")], features=f)
-        assert out["composite_structural_score"] == pytest.approx(0.2)
+        assert out["composite_structural_score"] == pytest.approx(0.4)
 
     def test_composite_is_mean_over_determinate_only(self):
         out = score_findings([finding("PROC-001", "procurement"),
