@@ -69,7 +69,7 @@ jobs:
         run: |
           python scripts/restore_reference_cases.py
           python -m pytest tests/ -q \
-            --ignore=tests/test_docker_live.py
+            --ignore=tests/test_docker_live.py --ignore=tests/test_docker_watch_live.py
 
   container:
     name: Container tests (build + live API)
@@ -92,7 +92,7 @@ jobs:
       - name: Run Docker live tests
         # ubuntu-latest runners ship a working Docker daemon and the
         # compose plugin; the fixture builds the image itself.
-        run: python -m pytest tests/test_docker_live.py -q --junitxml=/tmp/container-results.xml
+        run: python -m pytest tests/test_docker_live.py tests/test_docker_watch_live.py -q --junitxml=/tmp/container-results.xml
 
       - name: Confirm live tests executed
         run: |

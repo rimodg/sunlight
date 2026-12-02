@@ -35,7 +35,8 @@ def source_files(root):
         paths.extend(p for p in root.glob(pattern) if p.is_file())
     paths.extend(root / name for name in ["requirements.lock", "requirements.txt", "Dockerfile",
                  "scripts/watch_service.py", "scripts/run_watch_service.py", "scripts/watch-service",
-                 "scripts/install-watch", "scripts/uninstall-watch"] if (root / name).is_file())
+                 "scripts/install-watch", "scripts/uninstall-watch",
+                 "deploy/watch/Dockerfile"] if (root / name).is_file())
     result = {}
     for path in sorted(set(paths)):
         if path.is_symlink() or root not in path.resolve().parents:

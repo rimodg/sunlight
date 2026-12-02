@@ -50,7 +50,8 @@ def build_identity(root=None):
     files += sorted((root / "data/evidence_maps").glob("*.json"))
     files += [root / p for p in ["scripts/watch_service.py", "scripts/run_watch_service.py",
                                 "scripts/watch-service", "scripts/install-watch", "scripts/uninstall-watch",
-                                "config/watch-runtime.json", "deploy/launchd/org.sunlight.watch.plist"] if (root / p).exists()]
+                                "config/watch-runtime.json", "deploy/launchd/org.sunlight.watch.plist",
+                                "deploy/watch/Dockerfile"] if (root / p).exists()]
     hashes = {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest() for p in files}
     try:
         commit = subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], stderr=subprocess.DEVNULL, text=True).strip()
@@ -171,6 +172,24 @@ class WatchEngine:
         return current
 
 
+def run_scheduler(engine, *, once=False, stop=None):
+    while stop is None or not stop.is_set():
+        try:
+            engine.tick()
+            failed = health(engine.journal, now())["scheduler"]["outcome"] == "failed"
+        except Exception:
+            failed = True
+        print(canonical({"event": "watch_tick_failed" if failed else "watch_tick_recorded", "at": now()}), flush=True)
+        if once:
+            if failed:
+                raise SystemExit(1)
+            return
+        if stop is None:
+            time.sleep(engine.interval)
+        else:
+            stop.wait(engine.interval)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-dir", required=True)
@@ -204,20 +223,7 @@ def main():
             print(canonical(packet(journal, args.packet)))
             return
         engine = WatchEngine(journal, pol, interval=args.interval)
-        while True:
-            try:
-                engine.tick()
-                failed = health(journal, now())["scheduler"]["outcome"] == "failed"
-                print(canonical({"event": "watch_tick_failed" if failed else "watch_tick_recorded", "at": now()}), flush=True)
-                if args.once and failed:
-                    raise SystemExit(1)
-            except Exception:
-                print(canonical({"event": "watch_tick_failed", "at": now()}), flush=True)
-                if args.once:
-                    raise SystemExit(1)
-            if args.once:
-                break
-            time.sleep(args.interval)
+        run_scheduler(engine, once=args.once)
     finally:
         journal.close()
 

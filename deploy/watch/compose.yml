@@ -1,0 +1,31 @@
+services:
+  watch:
+    build:
+      context: ../..
+      dockerfile: deploy/watch/Dockerfile
+      args:
+        SUNLIGHT_BUILD_COMMIT: ${SUNLIGHT_BUILD_COMMIT:-}
+    restart: unless-stopped
+    stop_grace_period: 3m
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,noexec,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      SUNLIGHT_WATCH_POLICY_SHA256: ${SUNLIGHT_WATCH_POLICY_SHA256:?Set the reviewed source policy digest}
+      SUNLIGHT_WATCH_INTERVAL_SECONDS: ${SUNLIGHT_WATCH_INTERVAL_SECONDS:-60}
+    volumes:
+      - type: bind
+        source: ${SUNLIGHT_WATCH_DATA_DIR:?Set the durable host journal directory}
+        target: /var/lib/sunlight
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${SUNLIGHT_WATCH_POLICY:?Set the reviewed source policy file}
+        target: /etc/sunlight/source-policy.json
+        read_only: true
+        bind:
+          create_host_path: false

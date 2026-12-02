@@ -98,6 +98,9 @@ captures, database, logs and packets live outside the clone. `--packet ID`
 exports an examination packet to stdout; `--verify-packet PATH` replays it with
 the same source hash. Persist either output outside the repository.
 
+For the pinned Linux container and journal cutover procedure, see
+[Linux watch service](LINUX_WATCH_SERVICE.md).
+
 The hash chain detects accidental mutation; it is not an issuer signature and
 cannot prevent a database administrator rebuilding a chain. Packets prove
 reproducibility of a reading from frozen inputs, not truth of the source claims.
