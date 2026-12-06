@@ -17,7 +17,7 @@ def _normalize_amount(amount: Any) -> Optional[Decimal]:
         return None
     try:
         return Decimal(str(amount))
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, ArithmeticError):
         return None
 
 
@@ -76,6 +76,45 @@ def _deduplicate_contracts(contracts: List[Dict]) -> List[Dict]:
     return unique
 
 
+def _deduplicate_financial_links(financial_links: List[Dict], observations: List[Dict]) -> List[Dict]:
+    """Deduplicate financial links by canonical contract identity (ocid, contract_id).
+    
+    Keeps the latest version of each contract's financial link, which reflects
+    the current award reference and contract value. This ensures that contract
+    reassignments, corrections, and cancellations are properly reflected in
+    the current-state assessment.
+    """
+    from watch_identity import digest
+    
+    # Build a map from contract evidence digest to (ocid, evidence_date)
+    contract_evidence_info = {}
+    for obs in observations:
+        obs_digest = digest(obs)
+        ocid = obs.get('record', {}).get('ocid', '')
+        evidence_date = obs.get('reference', {}).get('published_at', '')
+        contract_evidence_info[obs_digest] = (ocid, evidence_date)
+    
+    # Group financial links by canonical contract identity
+    groups = defaultdict(list)
+    for fl in financial_links:
+        contract = fl.get('contract', {})
+        contract_id = contract.get('id')
+        contract_evidence = fl.get('contract_evidence')
+        if contract_id and contract_evidence:
+            ocid, evidence_date = contract_evidence_info.get(contract_evidence, ('', ''))
+            key = (ocid, contract_id)
+            groups[key].append((evidence_date, fl))
+    
+    # Keep the latest version for each contract
+    unique = []
+    for key, group in groups.items():
+        # Sort by evidence_date descending, keep the first (latest)
+        group.sort(key=lambda x: x[0], reverse=True)
+        unique.append(group[0][1])
+    
+    return unique
+
+
 def _eligible_awards(financial_links: List[Dict], observations: List[Dict]) -> List[Dict]:
     """Get all eligible (distinct, non-cancelled, non-superseded) awards from observations."""
     # Collect all awards from observations directly with their evidence identity
@@ -87,6 +126,7 @@ def _eligible_awards(financial_links: List[Dict], observations: List[Dict]) -> L
         ocid = record.get('ocid', '')
         for award in record.get('awards', []):
             aid = award.get('id')
+            award_status = award.get('status')
             if aid and isinstance(aid, str) and aid.strip():
                 # Determine status from financial_links
                 status = 'unlinked'
@@ -107,10 +147,14 @@ def _eligible_awards(financial_links: List[Dict], observations: List[Dict]) -> L
                     'award_id': aid,
                     'award_path': award_path,
                     'status': status,
+                    'award_status': award_status,  # Preserve award's own status
                     'contract_evidence': contract_evidence,
                     'award_value': award.get('value'),
                 })
-    return _deduplicate_awards(all_awards)
+    # Deduplicate first, then filter out cancelled
+    unique = _deduplicate_awards(all_awards)
+    # Filter out cancelled awards (check the latest version's award_status)
+    return [a for a in unique if a.get('award_status') != 'cancelled']
 
 
 def _eligible_contracts(financial_links: List[Dict], observations: List[Dict]) -> List[Dict]:
@@ -126,6 +170,7 @@ def _eligible_contracts(financial_links: List[Dict], observations: List[Dict]) -
         obs_evidence_digest = digest(obs)
         for contract in record.get('contracts', []):
             cid = contract.get('id')
+            contract_status = contract.get('status')
             if cid and isinstance(cid, str) and cid.strip():
                 # Determine status from financial_links
                 status = 'unlinked'
@@ -147,17 +192,25 @@ def _eligible_contracts(financial_links: List[Dict], observations: List[Dict]) -
                     'award_id': award_id,
                     'award_reference': contract.get('awardID'),
                     'status': status,
+                    'contract_status': contract_status,  # Preserve contract's own status
                     'value': contract.get('value'),
                     'award_observations': award_observations,
                 })
-    return _deduplicate_contracts(all_contracts)
+    # Deduplicate first, then filter out cancelled
+    unique = _deduplicate_contracts(all_contracts)
+    # Filter out cancelled contracts (check the latest version's contract_status)
+    return [c for c in unique if c.get('contract_status') != 'cancelled']
 
 
 def _compute_coverage(financial_links: List[Dict], observations: List[Dict]) -> Dict:
     """Compute comprehensive financial coverage metrics."""
+    # Deduplicate financial links to current state (latest version per contract)
+    # This ensures contract reassignments, corrections, cancellations are reflected
+    current_financial_links = _deduplicate_financial_links(financial_links, observations)
+    
     # Get eligible awards and contracts (deduplicated to latest version)
-    eligible_awards = _eligible_awards(financial_links, observations)
-    eligible_contracts = _eligible_contracts(financial_links, observations)
+    eligible_awards = _eligible_awards(current_financial_links, observations)
+    eligible_contracts = _eligible_contracts(current_financial_links, observations)
     
     # Track linked awards and contracts by their unique keys
     linked_award_keys = set()
@@ -185,7 +238,7 @@ def _compute_coverage(financial_links: List[Dict], observations: List[Dict]) -> 
                 amount = _normalize_amount(award_value.get('amount'))
                 if currency and amount is not None:
                     award_id_to_value[(ocid, award_id)] = (currency, amount)
-
+    
     # Build a map from contract_id to contract value from eligible_contracts (deduplicated to latest version)
     # This ensures we use the latest/corrected contract value for linked contract value calculation
     contract_id_to_value = {}
@@ -216,13 +269,13 @@ def _compute_coverage(financial_links: List[Dict], observations: List[Dict]) -> 
             cid = contract.get('id')
             if cid:
                 contract_evidence_to_ocid[obs_evidence] = ocid
-
+    
     # Process financial links to find linked relationships
     # Track which awards have already been counted for linked award value to avoid double-counting
     # Use (ocid, award_id) as key to identify the same economic award across releases
     counted_linked_awards = set()
     
-    for fl in financial_links:
+    for fl in current_financial_links:
         if fl.get('status') != 'linked':
             continue
 
@@ -248,14 +301,14 @@ def _compute_coverage(financial_links: List[Dict], observations: List[Dict]) -> 
 
         # Track linked contract value using canonical contract identity
         # to avoid double-counting republications
-        contract_value = contract.get('value')
-        if contract_value and ocid and contract_id:
+        # Use the canonical current contract value from eligible_contracts (deduplicated latest)
+        if ocid and contract_id:
             contract_key = (ocid, contract_id)
             if contract_key not in counted_linked_contracts:
                 counted_linked_contracts.add(contract_key)
-                currency = _get_currency(contract_value)
-                amount = _normalize_amount(contract_value.get('amount'))
-                if currency and amount is not None:
+                # Use the deduplicated current contract value, not the historical value from this link
+                if contract_key in contract_id_to_value:
+                    currency, amount = contract_id_to_value[contract_key]
                     linked_contract_value_by_currency[currency] += amount
         
         # Find the ocid for this award_id using the FIRST award observation
@@ -296,8 +349,12 @@ def _compute_coverage(financial_links: List[Dict], observations: List[Dict]) -> 
                             amount = _normalize_amount(award_value.get('amount'))
                             if currency and amount is not None:
                                 award_value_by_currency[currency] += amount
-                            elif amount is None:
+                            else:
+                                # Missing currency or invalid amount
                                 awards_with_unknown_value += 1
+                        else:
+                            # Missing value object entirely
+                            awards_with_unknown_value += 1
                         break
                 break
     
@@ -309,8 +366,12 @@ def _compute_coverage(financial_links: List[Dict], observations: List[Dict]) -> 
             amount = _normalize_amount(contract_value.get('amount'))
             if currency and amount is not None:
                 contract_value_by_currency[currency] += amount
-            elif amount is None:
+            else:
+                # Missing currency or invalid amount
                 contracts_with_unknown_value += 1
+        else:
+            # Missing value object entirely
+            contracts_with_unknown_value += 1
     
     # Calculate coverage ratios
     total_eligible_awards = len(eligible_awards)
@@ -368,6 +429,62 @@ def _compute_coverage(financial_links: List[Dict], observations: List[Dict]) -> 
         linked = linked_contract_value_by_currency.get(currency, Decimal('0'))
         unresolved_contract_value[currency] = total - linked
     
+    # Accounting invariants - verify financial conservation
+    invariants_passed = True
+    invariant_errors = []
+    
+    # 1. Count invariants: 0 <= linked <= eligible
+    if not (0 <= total_linked_awards <= total_eligible_awards):
+        invariants_passed = False
+        invariant_errors.append(f"award_count_invariant_violated: linked={total_linked_awards} eligible={total_eligible_awards}")
+    
+    if not (0 <= total_linked_contracts <= total_eligible_contracts):
+        invariants_passed = False
+        invariant_errors.append(f"contract_count_invariant_violated: linked={total_linked_contracts} eligible={total_eligible_contracts}")
+    
+    # 2. Coverage ratio invariants: 0 <= ratio <= 1
+    if award_coverage:
+        ratio = Decimal(award_coverage['ratio'])
+        if not (Decimal('0') <= ratio <= Decimal('1')):
+            invariants_passed = False
+            invariant_errors.append(f"award_coverage_ratio_invariant_violated: ratio={ratio}")
+    
+    if contract_coverage:
+        ratio = Decimal(contract_coverage['ratio'])
+        if not (Decimal('0') <= ratio <= Decimal('1')):
+            invariants_passed = False
+            invariant_errors.append(f"contract_coverage_ratio_invariant_violated: ratio={ratio}")
+    
+    # 3. Monetary conservation invariants per currency
+    all_currencies = set(award_value_by_currency.keys()) | set(linked_award_value_by_currency.keys()) | set(unlinked_award_value.keys())
+    for currency in all_currencies:
+        total = award_value_by_currency.get(currency, Decimal('0'))
+        linked = linked_award_value_by_currency.get(currency, Decimal('0'))
+        unlinked = unlinked_award_value.get(currency, Decimal('0'))
+        
+        # Value coverage ratio invariant
+        if total > 0:
+            ratio = linked / total
+            if not (Decimal('0') <= ratio <= Decimal('1')):
+                invariants_passed = False
+                invariant_errors.append(f"award_value_coverage_ratio_invariant_violated [{currency}]: ratio={ratio}")
+        
+        # Conservation: total = linked + unlinked
+        if total != linked + unlinked:
+            invariants_passed = False
+            invariant_errors.append(f"award_value_conservation_invariant_violated [{currency}]: total={total} linked={linked} unlinked={unlinked} sum={linked+unlinked}")
+    
+    all_currencies_c = set(contract_value_by_currency.keys()) | set(linked_contract_value_by_currency.keys()) | set(unresolved_contract_value.keys())
+    for currency in all_currencies_c:
+        total = contract_value_by_currency.get(currency, Decimal('0'))
+        linked = linked_contract_value_by_currency.get(currency, Decimal('0'))
+        unresolved = unresolved_contract_value.get(currency, Decimal('0'))
+        
+        # Conservation: total = linked + unresolved
+        if total != linked + unresolved:
+            invariants_passed = False
+            invariant_errors.append(f"contract_value_conservation_invariant_violated [{currency}]: total={total} linked={linked} unresolved={unresolved} sum={linked+unresolved}")
+    
     return {
         'award_coverage': award_coverage,
         'contract_coverage': contract_coverage,
@@ -379,6 +496,8 @@ def _compute_coverage(financial_links: List[Dict], observations: List[Dict]) -> 
         'raw_award_values': {k: str(v) for k, v in award_value_by_currency.items()},
         'raw_contract_values': {k: str(v) for k, v in contract_value_by_currency.items()},
         'fully_assessable': awards_with_unknown_value == 0 and contracts_with_unknown_value == 0,
+        'invariants_passed': invariants_passed,
+        'invariant_errors': invariant_errors,
     }
 
 
@@ -441,9 +560,11 @@ def _determine_aggregate_assessment(
     
     if has_linked:
         if unlinked_awards > 0 or unlinked_contracts > 0:
+            # Trace is INCOMPLETE if any awards or contracts are unlinked
+            trace_status = 'INCOMPLETE'
+            trace_desc = 'Some awards or contracts unlinked'
             return ('PARTIALLY_LINKED', 'Some awards/contracts linked, others unlinked',
-                    'COMPLETE' if unlinked_contracts == 0 else 'INCOMPLETE',
-                    'Partial linkage established',
+                    trace_status, trace_desc,
                     f'PARTIALLY_LINKED — {linked_awards}/{total_awards} awards linked, {linked_contracts}/{total_contracts} contracts linked')
         else:
             # All linked
@@ -621,17 +742,20 @@ def assess_linkage(packet: dict) -> dict:
                 cross_release_unresolved = True
                 break
 
+    # Deduplicate financial links to current state for assessment
+    current_financial_links = _deduplicate_financial_links(financial_links, observations)
+    
     # Compute coverage metrics
     coverage = _compute_coverage(financial_links, observations)
     
-    # Determine aggregate assessment
+    # Determine aggregate assessment using current-state financial links
     link_status, link_desc, trace_status, trace_desc, overall_verdict = _determine_aggregate_assessment(
-        financial_links, observations, cross_release_unresolved, coverage
+        current_financial_links, observations, cross_release_unresolved, coverage
     )
     
-    # Determine cross-release status
+    # Determine cross-release status using current-state financial links
     cross_release_status, cross_release_desc = _determine_cross_release_status(
-        financial_links, observations, cross_release_unresolved, coverage
+        current_financial_links, observations, cross_release_unresolved, coverage
     )
 
     if not has_contracts:

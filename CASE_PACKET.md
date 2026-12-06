@@ -30,7 +30,7 @@
 | **Currency Consistency** | **MISMATCH** — Award in GBP 669,612, Contract in EUR 669,612 | Release 1 award.value.currency=GBP; Release 2 contract.value.currency=EUR | High |
 | **Procurement Method** | **DIRECT AWARD** — Single supplier, intellectual property exemption (PA23 Sch.5) | tender.procurementMethod=direct; rationale=2023/54 | High |
 | **Competition** | **NOT APPLICABLE** — Direct award, no competition expected | procurementMethod=direct, 1 tenderer implied | High |
-| **Financial Trace** | **COMPLETE** — Partial linkage established | release_finance: 2 releases, 0 cross-release links | High |
+| **Financial Trace** | **INCOMPLETE** — Some awards or contracts unlinked | release_finance: 2 releases, 0 cross-release links | High |
 
 **Overall Structural Verdict:** PARTIALLY_LINKED — 1/2 awards linked, 1/1 contracts linked
 

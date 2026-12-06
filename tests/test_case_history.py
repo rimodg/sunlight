@@ -743,7 +743,8 @@ def test_linkage_cross_release_award_id_mismatch():
     # The link should be PARTIALLY_LINKED - award 2 is linked, award 1 is unlinked
     assert linkage['link_status'] == 'PARTIALLY_LINKED'
     assert linkage['cross_release_status'] == 'NOT_APPLICABLE'
-    assert 'Partial linkage established' in linkage['trace_desc']
+    assert 'unlinked' in linkage['trace_desc'].lower()
+    assert linkage['trace_status'] == 'INCOMPLETE'  # Trace is incomplete when awards are unlinked
     assert '1/2 awards linked' in linkage['overall_verdict'] or 'linked, others unlinked' in linkage['overall_verdict']
     assert linkage['assessment_version'] == 'sunlight.linkage-assessment.v2'
     assert linkage['coverage']['award_coverage']['numerator'] == 1
@@ -1488,4 +1489,647 @@ def test_evidence_distribution_preserves_original_evidence():
         readme = Path(tmpdir, 'README.txt').read_text()
         assert 'case.sha256' in readme, 'Checksum verification documented'
         assert 'trusted copy' in readme.lower(), 'Trusted copy guidance documented'
+
+
+# =============================================================================
+# PHASE 1 REGRESSION TESTS - Accounting Architecture
+# =============================================================================
+
+def test_regression_contract_value_correction():
+    """Regression test: Contract value correction from GBP 50 to GBP 75.
+    
+    Release 1: Award A = GBP 100, Contract X = GBP 50
+    Release 2: Contract X corrected to GBP 75
+    
+    Current state should show: eligible=75, linked=75, unresolved=0
+    Historical replay at Release 1 should show: eligible=50, linked=50, unresolved=0
+    """
+    from case_history import case_history, observation
+    from linkage_assessment import assess_linkage
+    
+    obs1 = observation('test-pub', {
+        'ocid': 'ocds-test-correction',
+        'id': 'release-1',
+        'date': '2026-01-15T10:00:00Z',
+        'tag': ['award', 'contract'],
+        'buyer': {'id': 'GB-PPON-123', 'name': 'Buyer A', 'roles': ['buyer']},
+        'tender': {'id': 'T-1', 'title': 'Test', 'procurementMethod': 'direct'},
+        'parties': [
+            {'id': 'GB-PPON-123', 'name': 'Buyer A', 'roles': ['buyer']},
+            {'id': 'GB-PPON-456', 'name': 'Supplier X', 'roles': ['supplier']}
+        ],
+        'awards': [{'id': 'A', 'date': '2026-01-15T00:00:00Z', 'value': {'amount': 100, 'currency': 'GBP'}, 'suppliers': [{'id': 'GB-PPON-456', 'name': 'Supplier X'}]}],
+        'contracts': [{'id': 'X', 'awardID': 'A', 'value': {'amount': 50, 'currency': 'GBP'}}],
+        'language': 'en'
+    }, captured_at='2026-01-15T10:00:00Z')
+
+    obs2 = observation('test-pub', {
+        'ocid': 'ocds-test-correction',
+        'id': 'release-2',
+        'date': '2026-01-20T10:00:00Z',
+        'tag': ['contract'],
+        'buyer': {'id': 'GB-PPON-123', 'name': 'Buyer A', 'roles': ['buyer']},
+        'tender': {'id': 'T-1', 'title': 'Test', 'procurementMethod': 'direct'},
+        'parties': [
+            {'id': 'GB-PPON-123', 'name': 'Buyer A', 'roles': ['buyer']},
+            {'id': 'GB-PPON-456', 'name': 'Supplier X', 'roles': ['supplier']}
+        ],
+        'contracts': [{'id': 'X', 'awardID': 'A', 'value': {'amount': 75, 'currency': 'GBP'}}],
+        'language': 'en'
+    }, captured_at='2026-01-20T10:00:00Z')
+
+    # Current state (both releases)
+    packet = case_history([obs1, obs2])
+    linkage = assess_linkage(packet)
+    coverage = linkage['coverage']
+    
+    assert coverage['raw_contract_values']['GBP'] == '75', 'Eligible contract value should be corrected value (75)'
+    assert coverage['unresolved_contract_value']['GBP'] == '0', 'Unresolved should be 0 (fully linked at current value)'
+    assert linkage['link_status'] == 'FULLY_LINKED'
+
+    # Historical replay (only release 1)
+    packet_hist = case_history([obs1])
+    linkage_hist = assess_linkage(packet_hist)
+    coverage_hist = linkage_hist['coverage']
+    
+    assert coverage_hist['raw_contract_values']['GBP'] == '50', 'Historical replay should show original value (50)'
+    assert coverage_hist['unresolved_contract_value']['GBP'] == '0', 'Historical replay should be fully linked at that time'
+
+
+def test_regression_contract_cancellation():
+    """Regression test: Cancelled contract excluded from current eligibility.
+    
+    Release 1: Contract X = GBP 100, status=active
+    Release 2: Contract X = GBP 100, status=cancelled
+    
+    Current state should show: 0 eligible contracts
+    """
+    from case_history import case_history, observation
+    from linkage_assessment import assess_linkage, _eligible_contracts
+    
+    obs1 = observation('test-pub', {
+        'ocid': 'ocds-test-cancel-contract',
+        'id': 'release-1',
+        'date': '2026-01-15T10:00:00Z',
+        'tag': ['award', 'contract'],
+        'buyer': {'id': 'GB-PPON-123', 'name': 'Buyer A', 'roles': ['buyer']},
+        'tender': {'id': 'T-1', 'title': 'Test', 'procurementMethod': 'direct'},
+        'parties': [
+            {'id': 'GB-PPON-123', 'name': 'Buyer A', 'roles': ['buyer']},
+            {'id': 'GB-PPON-456', 'name': 'Supplier X', 'roles': ['supplier']}
+        ],
+        'awards': [{'id': 'A', 'date': '2026-01-15T00:00:00Z', 'value': {'amount': 100, 'currency': 'GBP'}, 'suppliers': [{'id': 'GB-PPON-456', 'name': 'Supplier X'}]}],
+        'contracts': [{'id': 'X', 'awardID': 'A', 'value': {'amount': 100, 'currency': 'GBP'}, 'status': 'active'}],
+        'language': 'en'
+    }, captured_at='2026-01-15T10:00:00Z')
+
+    obs2 = observation('test-pub', {
+        'ocid': 'ocds-test-cancel-contract',
+        'id': 'release-2',
+        'date': '2026-01-20T10:00:00Z',
+        'tag': ['contract'],
+        'buyer': {'id': 'GB-PPON-123', 'name': 'Buyer A', 'roles': ['buyer']},
+        'tender': {'id': 'T-1', 'title': 'Test', 'procurementMethod': 'direct'},
+        'parties': [
+            {'id': 'GB-PPON-123', 'name': 'Buyer A', 'roles': ['buyer']},
+            {'id': 'GB-PPON-456', 'name': 'Supplier X', 'roles': ['supplier']}
+        ],
+        'contracts': [{'id': 'X', 'awardID': 'A', 'value': {'amount': 100, 'currency': 'GBP'}, 'status': 'cancelled'}],
+        'language': 'en'
+    }, captured_at='2026-01-20T10:00:00Z')
+
+    packet = case_history([obs1, obs2])
+    eligible = _eligible_contracts(packet['financial_links'], packet['observations'])
+    assert len(eligible) == 0, 'Cancelled contract should be excluded from current eligibility'
+
+
+def test_regression_award_cancellation():
+    """Regression test: Cancelled award excluded from current eligibility."""
+    from case_history import case_history, observation
+    from linkage_assessment import _eligible_awards
+    
+    obs1 = observation('test-pub', {
+        'ocid': 'ocds-test-cancel-award',
+        'id': 'release-1',
+        'date': '2026-01-15T10:00:00Z',
+        'tag': ['award', 'contract'],
+        'buyer': {'id': 'GB-PPON-123', 'name': 'Buyer A', 'roles': ['buyer']},
+        'tender': {'id': 'T-1', 'title': 'Test', 'procurementMethod': 'direct'},
+        'parties': [
+            {'id': 'GB-PPON-123', 'name': 'Buyer A', 'roles': ['buyer']},
+            {'id': 'GB-PPON-456', 'name': 'Supplier X', 'roles': ['supplier']}
+        ],
+        'awards': [{'id': 'A', 'date': '2026-01-15T00:00:00Z', 'value': {'amount': 100, 'currency': 'GBP'}, 'suppliers': [{'id': 'GB-PPON-456', 'name': 'Supplier X'}], 'status': 'active'}],
+        'contracts': [{'id': 'X', 'awardID': 'A', 'value': {'amount': 100, 'currency': 'GBP'}, 'status': 'active'}],
+        'language': 'en'
+    }, captured_at='2026-01-15T10:00:00Z')
+
+    obs2 = observation('test-pub', {
+        'ocid': 'ocds-test-cancel-award',
+        'id': 'release-2',
+        'date': '2026-01-20T10:00:00Z',
+        'tag': ['award'],
+        'buyer': {'id': 'GB-PPON-123', 'name': 'Buyer A', 'roles': ['buyer']},
+        'tender': {'id': 'T-1', 'title': 'Test', 'procurementMethod': 'direct'},
+        'parties': [
+            {'id': 'GB-PPON-123', 'name': 'Buyer A', 'roles': ['buyer']},
+            {'id': 'GB-PPON-456', 'name': 'Supplier X', 'roles': ['supplier']}
+        ],
+        'awards': [{'id': 'A', 'date': '2026-01-15T00:00:00Z', 'value': {'amount': 100, 'currency': 'GBP'}, 'suppliers': [{'id': 'GB-PPON-456', 'name': 'Supplier X'}], 'status': 'cancelled'}],
+        'language': 'en'
+    }, captured_at='2026-01-20T10:00:00Z')
+
+    packet = case_history([obs1, obs2])
+    eligible = _eligible_awards(packet['financial_links'], packet['observations'])
+    assert len(eligible) == 0, 'Cancelled award should be excluded from current eligibility'
+
+
+def test_regression_contract_reassignment():
+    """Regression test: Contract reassignment from Award A to Award B.
+    
+    Release 1: Award A=100, Award B=200, Contract X -> Award A (100)
+    Release 2: Contract X reassigned to Award B (200)
+    
+    Current state: Only Award B linked, Award A unlinked
+    """
+    from case_history import case_history, observation
+    from linkage_assessment import assess_linkage
+    
+    obs1 = observation('test-pub', {
+        'ocid': 'ocds-test-reassign',
+        'id': 'release-1',
+        'date': '2026-01-15T10:00:00Z',
+        'tag': ['award', 'contract'],
+        'buyer': {'id': 'GB-PPON-123', 'name': 'Buyer A', 'roles': ['buyer']},
+        'tender': {'id': 'T-1', 'title': 'Test', 'procurementMethod': 'direct'},
+        'parties': [
+            {'id': 'GB-PPON-123', 'name': 'Buyer A', 'roles': ['buyer']},
+            {'id': 'GB-PPON-456', 'name': 'Supplier X', 'roles': ['supplier']},
+            {'id': 'GB-PPON-789', 'name': 'Supplier Y', 'roles': ['supplier']}
+        ],
+        'awards': [
+            {'id': 'A', 'date': '2026-01-15T00:00:00Z', 'value': {'amount': 100, 'currency': 'GBP'}, 'suppliers': [{'id': 'GB-PPON-456', 'name': 'Supplier X'}]},
+            {'id': 'B', 'date': '2026-01-15T00:00:00Z', 'value': {'amount': 200, 'currency': 'GBP'}, 'suppliers': [{'id': 'GB-PPON-789', 'name': 'Supplier Y'}]}
+        ],
+        'contracts': [{'id': 'X', 'awardID': 'A', 'value': {'amount': 100, 'currency': 'GBP'}, 'status': 'active'}],
+        'language': 'en'
+    }, captured_at='2026-01-15T10:00:00Z')
+
+    obs2 = observation('test-pub', {
+        'ocid': 'ocds-test-reassign',
+        'id': 'release-2',
+        'date': '2026-01-20T10:00:00Z',
+        'tag': ['contract'],
+        'buyer': {'id': 'GB-PPON-123', 'name': 'Buyer A', 'roles': ['buyer']},
+        'tender': {'id': 'T-1', 'title': 'Test', 'procurementMethod': 'direct'},
+        'parties': [
+            {'id': 'GB-PPON-123', 'name': 'Buyer A', 'roles': ['buyer']},
+            {'id': 'GB-PPON-456', 'name': 'Supplier X', 'roles': ['supplier']},
+            {'id': 'GB-PPON-789', 'name': 'Supplier Y', 'roles': ['supplier']}
+        ],
+        'contracts': [{'id': 'X', 'awardID': 'B', 'value': {'amount': 200, 'currency': 'GBP'}, 'status': 'active'}],
+        'language': 'en'
+    }, captured_at='2026-01-20T10:00:00Z')
+
+    packet = case_history([obs1, obs2])
+    linkage = assess_linkage(packet)
+    coverage = linkage['coverage']
+    
+    # Only Award B should be linked (current contract references B)
+    assert coverage['award_coverage']['numerator'] == 1, 'Only 1 award should be linked (B)'
+    assert coverage['award_coverage']['denominator'] == 2, '2 awards total'
+    assert coverage['unlinked_award_value']['GBP'] == '100', 'Award A (100) should be unlinked'
+    assert linkage['link_status'] == 'PARTIALLY_LINKED'
+
+
+def test_regression_missing_award_value():
+    """Regression test: Missing award value object counted as unknown."""
+    from case_history import case_history, observation
+    from linkage_assessment import assess_linkage
+    
+    obs1 = observation('test-pub', {
+        'ocid': 'ocds-test-missing-value',
+        'id': 'release-1',
+        'date': '2026-01-15T10:00:00Z',
+        'tag': ['award', 'contract'],
+        'buyer': {'id': 'GB-PPON-123', 'name': 'Buyer A', 'roles': ['buyer']},
+        'tender': {'id': 'T-1', 'title': 'Test', 'procurementMethod': 'direct'},
+        'parties': [
+            {'id': 'GB-PPON-123', 'name': 'Buyer A', 'roles': ['buyer']},
+            {'id': 'GB-PPON-456', 'name': 'Supplier X', 'roles': ['supplier']}
+        ],
+        'awards': [{'id': 'A', 'date': '2026-01-15T00:00:00Z', 'suppliers': [{'id': 'GB-PPON-456', 'name': 'Supplier X'}]}],  # No value
+        'contracts': [{'id': 'X', 'awardID': 'A', 'value': {'amount': 100, 'currency': 'GBP'}}],
+        'language': 'en'
+    }, captured_at='2026-01-15T10:00:00Z')
+
+    packet = case_history([obs1])
+    linkage = assess_linkage(packet)
+    coverage = linkage['coverage']
+    
+    assert coverage['awards_with_unknown_value'] == 1, 'Missing value should be counted as unknown'
+    assert coverage['fully_assessable'] == False, 'Should not be fully assessable'
+
+
+def test_regression_missing_contract_value():
+    """Regression test: Missing contract value object counted as unknown."""
+    from case_history import case_history, observation
+    from linkage_assessment import assess_linkage
+    
+    obs1 = observation('test-pub', {
+        'ocid': 'ocds-test-contract-missing-value',
+        'id': 'release-1',
+        'date': '2026-01-15T10:00:00Z',
+        'tag': ['award', 'contract'],
+        'buyer': {'id': 'GB-PPON-123', 'name': 'Buyer A', 'roles': ['buyer']},
+        'tender': {'id': 'T-1', 'title': 'Test', 'procurementMethod': 'direct'},
+        'parties': [
+            {'id': 'GB-PPON-123', 'name': 'Buyer A', 'roles': ['buyer']},
+            {'id': 'GB-PPON-456', 'name': 'Supplier X', 'roles': ['supplier']}
+        ],
+        'awards': [{'id': 'A', 'date': '2026-01-15T00:00:00Z', 'value': {'amount': 100, 'currency': 'GBP'}, 'suppliers': [{'id': 'GB-PPON-456', 'name': 'Supplier X'}]}],
+        'contracts': [{'id': 'X', 'awardID': 'A'}],  # No value
+        'language': 'en'
+    }, captured_at='2026-01-15T10:00:00Z')
+
+    packet = case_history([obs1])
+    linkage = assess_linkage(packet)
+    coverage = linkage['coverage']
+    
+    assert coverage['contracts_with_unknown_value'] == 1, 'Missing contract value should be counted as unknown'
+    assert coverage['fully_assessable'] == False
+
+
+def test_regression_missing_currency():
+    """Regression test: Missing currency counted as unknown."""
+    from case_history import case_history, observation
+    from linkage_assessment import assess_linkage
+    
+    obs1 = observation('test-pub', {
+        'ocid': 'ocds-test-missing-currency',
+        'id': 'release-1',
+        'date': '2026-01-15T10:00:00Z',
+        'tag': ['award', 'contract'],
+        'buyer': {'id': 'GB-PPON-123', 'name': 'Buyer A', 'roles': ['buyer']},
+        'tender': {'id': 'T-1', 'title': 'Test', 'procurementMethod': 'direct'},
+        'parties': [
+            {'id': 'GB-PPON-123', 'name': 'Buyer A', 'roles': ['buyer']},
+            {'id': 'GB-PPON-456', 'name': 'Supplier X', 'roles': ['supplier']}
+        ],
+        'awards': [{'id': 'A', 'date': '2026-01-15T00:00:00Z', 'value': {'amount': 100}, 'suppliers': [{'id': 'GB-PPON-456', 'name': 'Supplier X'}]}],  # Missing currency
+        'contracts': [{'id': 'X', 'awardID': 'A', 'value': {'amount': 100, 'currency': 'GBP'}}],
+        'language': 'en'
+    }, captured_at='2026-01-15T10:00:00Z')
+
+    packet = case_history([obs1])
+    linkage = assess_linkage(packet)
+    coverage = linkage['coverage']
+    
+    assert coverage['awards_with_unknown_value'] == 1, 'Missing currency should be counted as unknown'
+
+
+def test_regression_invalid_monetary_values():
+    """Regression test: Invalid monetary values counted as unknown."""
+    from case_history import case_history, observation
+    from linkage_assessment import assess_linkage
+    
+    obs1 = observation('test-pub', {
+        'ocid': 'ocds-test-invalid-amount',
+        'id': 'release-1',
+        'date': '2026-01-15T10:00:00Z',
+        'tag': ['award', 'contract'],
+        'buyer': {'id': 'GB-PPON-123', 'name': 'Buyer A', 'roles': ['buyer']},
+        'tender': {'id': 'T-1', 'title': 'Test', 'procurementMethod': 'direct'},
+        'parties': [
+            {'id': 'GB-PPON-123', 'name': 'Buyer A', 'roles': ['buyer']},
+            {'id': 'GB-PPON-456', 'name': 'Supplier X', 'roles': ['supplier']}
+        ],
+        'awards': [{'id': 'A', 'date': '2026-01-15T00:00:00Z', 'value': {'amount': 'not-a-number', 'currency': 'GBP'}, 'suppliers': [{'id': 'GB-PPON-456', 'name': 'Supplier X'}]}],
+        'contracts': [{'id': 'X', 'awardID': 'A', 'value': {'amount': 100, 'currency': 'GBP'}}],
+        'language': 'en'
+    }, captured_at='2026-01-15T10:00:00Z')
+
+    packet = case_history([obs1])
+    linkage = assess_linkage(packet)
+    coverage = linkage['coverage']
+    
+    assert coverage['awards_with_unknown_value'] == 1, 'Invalid amount should be counted as unknown'
+
+
+def test_regression_zero_amount():
+    """Regression test: Zero amount is valid (not unknown)."""
+    from case_history import case_history, observation
+    from linkage_assessment import assess_linkage
+    
+    obs1 = observation('test-pub', {
+        'ocid': 'ocds-test-zero-amount',
+        'id': 'release-1',
+        'date': '2026-01-15T10:00:00Z',
+        'tag': ['award', 'contract'],
+        'buyer': {'id': 'GB-PPON-123', 'name': 'Buyer A', 'roles': ['buyer']},
+        'tender': {'id': 'T-1', 'title': 'Test', 'procurementMethod': 'direct'},
+        'parties': [
+            {'id': 'GB-PPON-123', 'name': 'Buyer A', 'roles': ['buyer']},
+            {'id': 'GB-PPON-456', 'name': 'Supplier X', 'roles': ['supplier']}
+        ],
+        'awards': [{'id': 'A', 'date': '2026-01-15T00:00:00Z', 'value': {'amount': 0, 'currency': 'GBP'}, 'suppliers': [{'id': 'GB-PPON-456', 'name': 'Supplier X'}]}],
+        'contracts': [{'id': 'X', 'awardID': 'A', 'value': {'amount': 100, 'currency': 'GBP'}}],
+        'language': 'en'
+    }, captured_at='2026-01-15T10:00:00Z')
+
+    packet = case_history([obs1])
+    linkage = assess_linkage(packet)
+    coverage = linkage['coverage']
+    
+    assert coverage['awards_with_unknown_value'] == 0, 'Zero amount should be valid'
+    assert coverage['fully_assessable'] == True
+    assert coverage['raw_award_values']['GBP'] == '0', 'Zero amount should be recorded'
+
+
+def test_regression_multiple_currencies():
+    """Regression test: Multiple currencies handled independently."""
+    from case_history import case_history, observation
+    from linkage_assessment import assess_linkage
+    
+    obs1 = observation('test-pub', {
+        'ocid': 'ocds-test-multi-currency',
+        'id': 'release-1',
+        'date': '2026-01-15T10:00:00Z',
+        'tag': ['award', 'contract'],
+        'buyer': {'id': 'GB-PPON-123', 'name': 'Buyer A', 'roles': ['buyer']},
+        'tender': {'id': 'T-1', 'title': 'Test', 'procurementMethod': 'direct'},
+        'parties': [
+            {'id': 'GB-PPON-123', 'name': 'Buyer A', 'roles': ['buyer']},
+            {'id': 'GB-PPON-456', 'name': 'Supplier X', 'roles': ['supplier']},
+            {'id': 'GB-PPON-789', 'name': 'Supplier Y', 'roles': ['supplier']}
+        ],
+        'awards': [
+            {'id': 'A', 'date': '2026-01-15T00:00:00Z', 'value': {'amount': 100, 'currency': 'GBP'}, 'suppliers': [{'id': 'GB-PPON-456', 'name': 'Supplier X'}]},
+            {'id': 'B', 'date': '2026-01-15T00:00:00Z', 'value': {'amount': 200, 'currency': 'EUR'}, 'suppliers': [{'id': 'GB-PPON-789', 'name': 'Supplier Y'}]}
+        ],
+        'contracts': [
+            {'id': 'X', 'awardID': 'A', 'value': {'amount': 100, 'currency': 'GBP'}},
+            {'id': 'Y', 'awardID': 'B', 'value': {'amount': 200, 'currency': 'EUR'}}
+        ],
+        'language': 'en'
+    }, captured_at='2026-01-15T10:00:00Z')
+
+    packet = case_history([obs1])
+    linkage = assess_linkage(packet)
+    coverage = linkage['coverage']
+    
+    assert 'GBP' in coverage['raw_award_values']
+    assert 'EUR' in coverage['raw_award_values']
+    assert coverage['value_coverage']['GBP']['ratio'] == '1'
+    assert coverage['value_coverage']['EUR']['ratio'] == '1'
+
+
+def test_regression_conflicting_versions():
+    """Regression test: Conflicting versions resolved to latest."""
+    from case_history import case_history, observation
+    from linkage_assessment import assess_linkage
+    
+    # Release 1: Contract X = 100
+    # Release 2: Contract X = 200 (conflicting correction)
+    obs1 = observation('test-pub', {
+        'ocid': 'ocds-test-conflict',
+        'id': 'release-1',
+        'date': '2026-01-15T10:00:00Z',
+        'tag': ['award', 'contract'],
+        'buyer': {'id': 'GB-PPON-123', 'name': 'Buyer A', 'roles': ['buyer']},
+        'tender': {'id': 'T-1', 'title': 'Test', 'procurementMethod': 'direct'},
+        'parties': [
+            {'id': 'GB-PPON-123', 'name': 'Buyer A', 'roles': ['buyer']},
+            {'id': 'GB-PPON-456', 'name': 'Supplier X', 'roles': ['supplier']}
+        ],
+        'awards': [{'id': 'A', 'date': '2026-01-15T00:00:00Z', 'value': {'amount': 200, 'currency': 'GBP'}, 'suppliers': [{'id': 'GB-PPON-456', 'name': 'Supplier X'}]}],
+        'contracts': [{'id': 'X', 'awardID': 'A', 'value': {'amount': 100, 'currency': 'GBP'}}],
+        'language': 'en'
+    }, captured_at='2026-01-15T10:00:00Z')
+
+    obs2 = observation('test-pub', {
+        'ocid': 'ocds-test-conflict',
+        'id': 'release-2',
+        'date': '2026-01-20T10:00:00Z',
+        'tag': ['contract'],
+        'buyer': {'id': 'GB-PPON-123', 'name': 'Buyer A', 'roles': ['buyer']},
+        'tender': {'id': 'T-1', 'title': 'Test', 'procurementMethod': 'direct'},
+        'parties': [
+            {'id': 'GB-PPON-123', 'name': 'Buyer A', 'roles': ['buyer']},
+            {'id': 'GB-PPON-456', 'name': 'Supplier X', 'roles': ['supplier']}
+        ],
+        'contracts': [{'id': 'X', 'awardID': 'A', 'value': {'amount': 200, 'currency': 'GBP'}}],
+        'language': 'en'
+    }, captured_at='2026-01-20T10:00:00Z')
+
+    packet = case_history([obs1, obs2])
+    linkage = assess_linkage(packet)
+    coverage = linkage['coverage']
+    
+    # Latest version (200) should be used
+    assert coverage['raw_contract_values']['GBP'] == '200'
+    assert coverage['unresolved_contract_value']['GBP'] == '0'
+
+
+def test_regression_partial_coverage():
+    """Regression test: Partial coverage correctly reported."""
+    from case_history import case_history, observation
+    from linkage_assessment import assess_linkage
+    
+    obs1 = observation('test-pub', {
+        'ocid': 'ocds-test-partial',
+        'id': 'release-1',
+        'date': '2026-01-15T10:00:00Z',
+        'tag': ['award', 'contract'],
+        'buyer': {'id': 'GB-PPON-123', 'name': 'Buyer A', 'roles': ['buyer']},
+        'tender': {'id': 'T-1', 'title': 'Test', 'procurementMethod': 'direct'},
+        'parties': [
+            {'id': 'GB-PPON-123', 'name': 'Buyer A', 'roles': ['buyer']},
+            {'id': 'GB-PPON-456', 'name': 'Supplier X', 'roles': ['supplier']},
+            {'id': 'GB-PPON-789', 'name': 'Supplier Y', 'roles': ['supplier']}
+        ],
+        'awards': [
+            {'id': 'A', 'date': '2026-01-15T00:00:00Z', 'value': {'amount': 100, 'currency': 'GBP'}, 'suppliers': [{'id': 'GB-PPON-456', 'name': 'Supplier X'}]},
+            {'id': 'B', 'date': '2026-01-15T00:00:00Z', 'value': {'amount': 200, 'currency': 'GBP'}, 'suppliers': [{'id': 'GB-PPON-789', 'name': 'Supplier Y'}]}
+        ],
+        'contracts': [{'id': 'X', 'awardID': 'A', 'value': {'amount': 100, 'currency': 'GBP'}}],
+        'language': 'en'
+    }, captured_at='2026-01-15T10:00:00Z')
+
+    packet = case_history([obs1])
+    linkage = assess_linkage(packet)
+    coverage = linkage['coverage']
+    
+    assert linkage['link_status'] == 'PARTIALLY_LINKED'
+    assert linkage['trace_status'] == 'INCOMPLETE'
+    assert coverage['award_coverage']['numerator'] == 1
+    assert coverage['award_coverage']['denominator'] == 2
+    # Award B (200) is unlinked, not Award A (100)
+    assert coverage['unlinked_award_value']['GBP'] == '200'
+
+
+def test_regression_duplicate_publication():
+    """Regression test: Duplicate publication doesn't double-count."""
+    from case_history import case_history, observation
+    from linkage_assessment import assess_linkage
+    
+    # Two identical releases (republication)
+    obs1 = observation('test-pub', {
+        'ocid': 'ocds-test-dup',
+        'id': 'release-1',
+        'date': '2026-01-15T10:00:00Z',
+        'tag': ['award', 'contract'],
+        'buyer': {'id': 'GB-PPON-123', 'name': 'Buyer A', 'roles': ['buyer']},
+        'tender': {'id': 'T-1', 'title': 'Test', 'procurementMethod': 'direct'},
+        'parties': [
+            {'id': 'GB-PPON-123', 'name': 'Buyer A', 'roles': ['buyer']},
+            {'id': 'GB-PPON-456', 'name': 'Supplier X', 'roles': ['supplier']}
+        ],
+        'awards': [{'id': 'A', 'date': '2026-01-15T00:00:00Z', 'value': {'amount': 100, 'currency': 'GBP'}, 'suppliers': [{'id': 'GB-PPON-456', 'name': 'Supplier X'}]}],
+        'contracts': [{'id': 'X', 'awardID': 'A', 'value': {'amount': 100, 'currency': 'GBP'}}],
+        'language': 'en'
+    }, captured_at='2026-01-15T10:00:00Z')
+
+    obs2 = observation('test-pub', {
+        'ocid': 'ocds-test-dup',
+        'id': 'release-2',
+        'date': '2026-01-16T10:00:00Z',
+        'tag': ['award', 'contract'],
+        'buyer': {'id': 'GB-PPON-123', 'name': 'Buyer A', 'roles': ['buyer']},
+        'tender': {'id': 'T-1', 'title': 'Test', 'procurementMethod': 'direct'},
+        'parties': [
+            {'id': 'GB-PPON-123', 'name': 'Buyer A', 'roles': ['buyer']},
+            {'id': 'GB-PPON-456', 'name': 'Supplier X', 'roles': ['supplier']}
+        ],
+        'awards': [{'id': 'A', 'date': '2026-01-15T00:00:00Z', 'value': {'amount': 100, 'currency': 'GBP'}, 'suppliers': [{'id': 'GB-PPON-456', 'name': 'Supplier X'}]}],
+        'contracts': [{'id': 'X', 'awardID': 'A', 'value': {'amount': 100, 'currency': 'GBP'}}],
+        'language': 'en'
+    }, captured_at='2026-01-16T10:00:00Z')
+
+    packet = case_history([obs1, obs2])
+    linkage = assess_linkage(packet)
+    coverage = linkage['coverage']
+    
+    # Should not double-count
+    assert coverage['raw_award_values']['GBP'] == '100'
+    assert coverage['raw_contract_values']['GBP'] == '100'
+    assert linkage['link_status'] == 'FULLY_LINKED'
+
+
+def test_regression_financial_conservation():
+    """Regression test: Financial conservation invariants hold."""
+    from case_history import case_history, observation
+    from linkage_assessment import assess_linkage
+    
+    obs1 = observation('test-pub', {
+        'ocid': 'ocds-test-conservation',
+        'id': 'release-1',
+        'date': '2026-01-15T10:00:00Z',
+        'tag': ['award', 'contract'],
+        'buyer': {'id': 'GB-PPON-123', 'name': 'Buyer A', 'roles': ['buyer']},
+        'tender': {'id': 'T-1', 'title': 'Test', 'procurementMethod': 'direct'},
+        'parties': [
+            {'id': 'GB-PPON-123', 'name': 'Buyer A', 'roles': ['buyer']},
+            {'id': 'GB-PPON-456', 'name': 'Supplier X', 'roles': ['supplier']},
+            {'id': 'GB-PPON-789', 'name': 'Supplier Y', 'roles': ['supplier']}
+        ],
+        'awards': [
+            {'id': 'A', 'date': '2026-01-15T00:00:00Z', 'value': {'amount': 100, 'currency': 'GBP'}, 'suppliers': [{'id': 'GB-PPON-456', 'name': 'Supplier X'}]},
+            {'id': 'B', 'date': '2026-01-15T00:00:00Z', 'value': {'amount': 200, 'currency': 'GBP'}, 'suppliers': [{'id': 'GB-PPON-789', 'name': 'Supplier Y'}]}
+        ],
+        'contracts': [
+            {'id': 'X', 'awardID': 'A', 'value': {'amount': 100, 'currency': 'GBP'}},
+            {'id': 'Y', 'awardID': 'B', 'value': {'amount': 200, 'currency': 'GBP'}}
+        ],
+        'language': 'en'
+    }, captured_at='2026-01-15T10:00:00Z')
+
+    packet = case_history([obs1])
+    linkage = assess_linkage(packet)
+    coverage = linkage['coverage']
+    
+    # Invariants should pass
+    assert coverage['invariants_passed'] == True
+    assert coverage['invariant_errors'] == []
+    
+    # Conservation: total = linked + unlinked (for awards)
+    # Here all linked, so unlinked = 0
+    assert coverage['raw_award_values']['GBP'] == '300'
+    assert coverage['unlinked_award_value']['GBP'] == '0'
+    
+    # Conservation: total = linked + unresolved (for contracts)
+    assert coverage['raw_contract_values']['GBP'] == '300'
+    assert coverage['unresolved_contract_value']['GBP'] == '0'
+
+
+def test_regression_mlpa_unknown_value_handling():
+    """Regression test: Authentic MLPA case unknown-value handling.
+    
+    The MLPA case has two awards with different IDs (1 and 2). Award 1 has a GBP value,
+    Award 2 (in the contract notice) has no value object. This correctly results in
+    one award with unknown value, making the case not fully assessable.
+    """
+    from case_history import case_history, observation
+    from linkage_assessment import assess_linkage
+    
+    obs1 = observation('find-a-tender', {
+        'ocid': 'ocds-h6vhtk-07912e',
+        'id': '107401-2026',
+        'date': '2026-11-12T09:45:47Z',
+        'tag': ['award', 'contract'],
+        'initiationType': 'tender',
+        'buyer': {'id': 'GB-PPON-PXQG-2592-VYYY', 'name': 'Manchester University NHS Foundation Trust', 'identifier': {'scheme': 'GB-PPON', 'id': 'PXQG-2592-VYYY'}, 'roles': ['buyer']},
+        'tender': {'id': 'C484717', 'title': 'Procurement of MLPA Reagents', 'status': 'complete', 'procurementMethod': 'direct', 'procurementMethodDetails': 'Direct award', 'legalBasis': {'id': '2023/54', 'scheme': 'UKPGA'}},
+        'parties': [
+            {'id': 'GB-PPON-PXQG-2592-VYYY', 'name': 'Manchester University NHS Foundation Trust', 'identifier': {'scheme': 'GB-PPON', 'id': 'PXQG-2592-VYYY'}, 'roles': ['buyer']},
+            {'id': 'GB-PPON-PRWG-4369-GJNP', 'name': 'MRC Holland', 'identifier': {'scheme': 'GB-PPON', 'id': 'PRWG-4369-GJNP'}, 'roles': ['supplier'], 'address': {'countryName': 'Netherlands', 'locality': 'Amsterdam', 'streetAddress': 'Wilem Schoutenstraat 1'}}
+        ],
+        'awards': [{
+            'id': '1',
+            'date': '2026-11-12T00:00:00Z',
+            'value': {'amount': 669612.00, 'currency': 'GBP'},
+            'suppliers': [{'id': 'GB-PPON-PRWG-4369-GJNP', 'name': 'MRC Holland'}]
+        }],
+        'language': 'en'
+    }, captured_at='2026-11-12T09:45:47Z')
+    
+    obs2 = observation('find-a-tender', {
+        'ocid': 'ocds-h6vhtk-07912e',
+        'id': '111036-2026',
+        'date': '2026-11-24T11:03:50Z',
+        'tag': ['award', 'contract'],
+        'initiationType': 'tender',
+        'buyer': {'id': 'GB-PPON-PXQG-2592-VYYY', 'name': 'Manchester University NHS Foundation Trust', 'identifier': {'scheme': 'GB-PPON', 'id': 'PXQG-2592-VYYY'}, 'roles': ['buyer']},
+        'tender': {'id': 'C484717', 'title': 'Procurement of MLPA Reagents', 'status': 'complete', 'procurementMethod': 'direct', 'procurementMethodDetails': 'Direct award', 'legalBasis': {'id': '2023/54', 'scheme': 'UKPGA'}},
+        'parties': [
+            {'id': 'GB-PPON-PXQG-2592-VYYY', 'name': 'Manchester University NHS Foundation Trust', 'identifier': {'scheme': 'GB-PPON', 'id': 'PXQG-2592-VYYY'}, 'roles': ['buyer']},
+            {'id': 'GB-PPON-PRWG-4369-GJNP', 'name': 'MRC Holland', 'identifier': {'scheme': 'GB-PPON', 'id': 'PRWG-4369-GJNP'}, 'roles': ['supplier'], 'address': {'countryName': 'Netherlands', 'locality': 'Amsterdam', 'streetAddress': 'Wilem Schoutenstraat 1'}}
+        ],
+        'awards': [{
+            'id': '2',
+            'status': 'active',
+            'suppliers': [{'id': 'GB-PPON-PRWG-4369-GJNP', 'name': 'MRC Holland'}]
+        }],
+        'contracts': [{
+            'id': '2',
+            'awardID': '2',
+            'value': {'amount': 669612.00, 'currency': 'EUR'},
+            'aboveThreshold': True,
+            'dateSigned': '2026-11-24T00:00:00Z'
+        }],
+        'language': 'en'
+    }, captured_at='2026-11-24T11:03:50Z')
+
+    packet = case_history([obs1, obs2])
+    linkage = assess_linkage(packet)
+    coverage = linkage['coverage']
+    
+    # Award 2 has no value object, so one award with unknown value
+    assert coverage['awards_with_unknown_value'] == 1
+    assert coverage['contracts_with_unknown_value'] == 0
+    assert coverage['fully_assessable'] == False  # Not fully assessable due to missing award value
+    
+    # Trace is incomplete due to cross-release award ID mismatch
+    assert linkage['trace_status'] == 'INCOMPLETE'
+    assert coverage['invariants_passed'] == True
 
