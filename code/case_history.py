@@ -17,6 +17,10 @@ from brief_verify import verify_brief, VerificationResult
 SCHEMA = 'sunlight.case-history.v1'
 RULE = 'reported-award-before-reported-deadline.v1'
 
+# Supported renderer versions for institutional review
+SUPPORTED_RENDERER_VERSIONS = {'sunlight.brief-renderer.v1'}
+RENDERER_VERSION = 'sunlight.brief-renderer.v1'
+
 
 def observation(source, record, captured_at, *, retention='canonical_record', original_sha256=None):
     ref = evidence_reference(source, record.get('id'), retention, digest(record),
@@ -150,6 +154,10 @@ def verify_packet(packet):
     return digest(packet)
 
 
+# Supported renderer versions
+SUPPORTED_RENDERER_VERSIONS = {'sunlight.brief-renderer.v1'}
+RENDERER_VERSION = 'sunlight.brief-renderer.v1'
+
 def offline_bundle(packet, brief: str | None = None):
     """Package the replay inputs, matching Python verifier, and optional brief together.
     
@@ -171,13 +179,14 @@ def offline_bundle(packet, brief: str | None = None):
         archive.writestr('case.sha256', checksum + '\n')
         if brief is not None:
             archive.writestr('CASE_PACKET.md', brief)
-            # Store brief verification result
+            # Store brief verification result with renderer version
             brief_result = verify_brief(brief, packet)
             archive.writestr('brief_verification.json', json.dumps({
                 'verified': brief_result.verified,
                 'claims_verified': len(brief_result.claims),
                 'errors': brief_result.errors,
-                'warnings': brief_result.warnings
+                'warnings': brief_result.warnings,
+                'renderer_version': RENDERER_VERSION
             }, indent=2))
         archive.writestr('README.txt', 'Run python3 case_history.py case.json and compare the printed digest with case.sha256. '
                          'Keep a separately trusted copy of the digest to detect replacement of the entire bundle.\n')
@@ -207,6 +216,7 @@ if __name__ == '__main__':
                 z.extractall(tmpdir)
                 case_path = Path(tmpdir) / 'case.json'
                 brief_path = Path(tmpdir) / 'CASE_PACKET.md'
+                brief_verification_path = Path(tmpdir) / 'brief_verification.json'
                 
                 # Verify case.json replay
                 case_digest = verify_packet(json.loads(case_path.read_text()))
@@ -214,6 +224,7 @@ if __name__ == '__main__':
                 
                 # Verify brief if present
                 brief_exists = brief_path.exists()
+                brief_verification_exists = brief_verification_path.exists()
                 if brief_exists:
                     from brief_verify import verify_brief
                     brief_text = brief_path.read_text()
@@ -229,10 +240,27 @@ if __name__ == '__main__':
                 else:
                     print('No brief found in bundle')
                 
-                # If --require-brief is set, fail if brief is missing or invalid
+                # If --require-brief is set, enforce institutional review requirements
                 if args.require_brief:
                     if not brief_exists:
                         print('ERROR: --require-brief set but no brief found in bundle')
+                        exit(1)
+                    if not brief_verification_exists:
+                        print('ERROR: --require-brief set but brief_verification.json missing from bundle')
+                        exit(1)
+                    # Check renderer version
+                    try:
+                        with open(brief_verification_path, 'r') as f:
+                            brief_verification = json.load(f)
+                        renderer_version = brief_verification.get('renderer_version')
+                        if not renderer_version:
+                            print('ERROR: --require-brief set but brief_verification.json missing renderer_version')
+                            exit(1)
+                        if renderer_version not in SUPPORTED_RENDERER_VERSIONS:
+                            print(f'ERROR: --require-brief set but unsupported renderer_version: {renderer_version}')
+                            exit(1)
+                    except (json.JSONDecodeError, KeyError):
+                        print('ERROR: --require-brief set but brief_verification.json is malformed')
                         exit(1)
                     if not brief_result.verified:
                         print('ERROR: --require-brief set but brief verification failed')
