@@ -273,7 +273,7 @@ def offline_bundle(packet, brief: str | None = None, *, require_institutional_va
             archive.writestr('brief_verification.json', json.dumps(receipt, indent=2))
         archive.writestr('README.txt', 'Run python3 case_history.py case.json and compare the printed digest with case.sha256. '
                          'Keep a separately trusted copy of the digest to detect replacement of the entire bundle.\n')
-        for name in ('case_history.py', 'award_finance.py', 'evidence_reference.py', 'watch_identity.py', 'watch_journal.py', 'brief_verify.py', 'linkage_assessment.py'):
+        for name in ('case_history.py', 'award_finance.py', 'evidence_reference.py', 'watch_identity.py', 'watch_journal.py', 'brief_verify.py', 'linkage_assessment.py', 'monetary.py'):
             archive.write(Path(__file__).with_name(name), name)
     return output.getvalue()
 

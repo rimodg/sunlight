@@ -18,7 +18,7 @@
 - What was paid? → No payment transactions observed in captured releases
 - What was delivered? → Contract period 2026-11-24T00:00:00Z to TBD, delivery not yet due
 - Who reported each fact? → Find a Tender (both award and contract notices)
-- What could an investigator establish? → **currency mismatch (GBP vs EUR)**; **award ID mismatch (1, 2)**
+- What could an investigator establish? → **award ID mismatch (1, 2)**
 
 ---
 
@@ -27,7 +27,7 @@
 | Dimension | Finding | Evidence | Confidence |
 |-----------|---------|----------|------------|
 | **Award-Contract Link** | **PARTIALLY LINKED** — Some awards/contracts linked, others unlinked | Core financial_links: 1 link(s) assessed | High |
-| **Currency Consistency** | **MISMATCH** — Award in GBP 669,612, Contract in EUR 669,612 | Release 1 award.value.currency=GBP; Release 2 contract.value.currency=EUR | High |
+| **Currency Consistency** | **UNKNOWN** — Currency unknown: Award currency missing; contract currency is EUR | contract:EUR | High |
 | **Procurement Method** | **DIRECT AWARD** — Single supplier, intellectual property exemption (PA23 Sch.5) | tender.procurementMethod=direct; rationale=2023/54 | High |
 | **Competition** | **NOT APPLICABLE** — Direct award, no competition expected | procurementMethod=direct, 1 tenderer implied | High |
 | **Financial Trace** | **INCOMPLETE** — Some awards or contracts unlinked | release_finance: 2 releases, 0 cross-release links | High |

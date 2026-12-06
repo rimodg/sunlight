@@ -10,26 +10,16 @@ getcontext().prec = 50
 ASSESSMENT_VERSION = 'sunlight.linkage-assessment.v2'
 FINANCIAL_COVERAGE_VERSION = 'sunlight.financial-coverage.v1'
 
-
-def _normalize_amount(amount: Any) -> Optional[Decimal]:
-    """Normalize monetary amount to Decimal, return None if missing/invalid/non-finite."""
-    if amount is None:
-        return None
-    try:
-        dec = Decimal(str(amount))
-        # Explicitly reject non-finite values (NaN, Infinity, -Infinity)
-        if not dec.is_finite():
-            return None
-        return dec
-    except (ValueError, TypeError, ArithmeticError):
-        return None
-
-
-def _get_currency(amount_obj: Any) -> Optional[str]:
-    """Extract currency from amount object."""
-    if isinstance(amount_obj, dict):
-        return amount_obj.get('currency')
-    return None
+# Import shared monetary utilities
+from monetary import (
+    normalize_monetary,
+    compare_currencies,
+    CurrencyComparison,
+    MonetaryStatus,
+    NormalizedMonetary,
+    format_monetary,
+    _format_amount_no_currency,
+)
 
 
 def _award_key(award: Dict) -> Tuple[str, str]:
@@ -207,7 +197,9 @@ def _eligible_contracts(financial_links: List[Dict], observations: List[Dict]) -
 
 
 def _compute_coverage(financial_links: List[Dict], observations: List[Dict]) -> Dict:
-    """Compute comprehensive financial coverage metrics."""
+    """Compute comprehensive financial coverage metrics with independent economic partitions."""
+    from monetary import normalize_monetary, compare_currencies, CurrencyComparison
+    
     # Deduplicate financial links to current state (latest version per contract)
     # This ensures contract reassignments, corrections, cancellations are reflected
     current_financial_links = _deduplicate_financial_links(financial_links, observations)
@@ -216,55 +208,62 @@ def _compute_coverage(financial_links: List[Dict], observations: List[Dict]) -> 
     eligible_awards = _eligible_awards(current_financial_links, observations)
     eligible_contracts = _eligible_contracts(current_financial_links, observations)
     
-    # Track linked awards and contracts by their unique keys
-    linked_award_keys = set()
-    linked_contract_keys = set()
+    # Build canonical economic identity maps
+    # Award identity: (ocid, award_id)
+    # Contract identity: (ocid, contract_id)
     
-    # Track value coverage per currency
-    award_value_by_currency = defaultdict(Decimal)
-    linked_award_value_by_currency = defaultdict(Decimal)
-    contract_value_by_currency = defaultdict(Decimal)
-    linked_contract_value_by_currency = defaultdict(Decimal)
+    # Build eligible award identities and their monetary values
+    eligible_award_identities = {}  # (ocid, award_id) -> {id, ocid, value, status, evidence}
+    eligible_award_values = {}      # (ocid, award_id) -> NormalizedMonetary
     
-    # Track which contracts have been counted for linked contract value (by canonical identity)
-    counted_linked_contracts = set()
-    
-    # Build a map from award_id to award value from eligible_awards (deduplicated to latest version)
-    # This ensures we use the latest/corrected award value for linked award value calculation
-    award_id_to_value = {}
     for award in eligible_awards:
-        award_id = award.get('award_id')
-        if award_id:
-            award_value = award.get('award_value')
-            if award_value:
-                ocid = award.get('ocid', '')
-                currency = _get_currency(award_value)
-                amount = _normalize_amount(award_value.get('amount'))
-                if currency and amount is not None:
-                    award_id_to_value[(ocid, award_id)] = (currency, amount)
+        aid = award.get('award_id')
+        ocid = award.get('ocid', '')
+        if aid:
+            key = (ocid, aid)
+            award_value_obj = award.get('award_value')
+            norm = normalize_monetary(award_value_obj) if award_value_obj else NormalizedMonetary(
+                amount=None, currency=None, status=MonetaryStatus.MISSING_AMOUNT,
+                original_amount=None, original_currency=None)
+            eligible_award_identities[key] = {
+                'id': aid, 'ocid': ocid, 'status': award.get('status'),
+                'evidence': award.get('evidence'), 'award_status': award.get('award_status')
+            }
+            eligible_award_values[key] = norm
     
-    # Build a map from contract_id to contract value from eligible_contracts (deduplicated to latest version)
-    # This ensures we use the latest/corrected contract value for linked contract value calculation
-    contract_id_to_value = {}
+    # Build eligible contract identities and their monetary values
+    eligible_contract_identities = {}  # (ocid, contract_id) -> {id, ocid, award_id, status, evidence}
+    eligible_contract_values = {}      # (ocid, contract_id) -> NormalizedMonetary
+    
     for contract in eligible_contracts:
         cid = contract.get('id')
+        ocid = contract.get('ocid', '')
         if cid:
-            contract_value = contract.get('value')
-            if contract_value:
-                ocid = contract.get('ocid', '')
-                currency = _get_currency(contract_value)
-                amount = _normalize_amount(contract_value.get('amount'))
-                if currency and amount is not None:
-                    contract_id_to_value[(ocid, cid)] = (currency, amount)
+            key = (ocid, cid)
+            contract_value_obj = contract.get('value')
+            norm = normalize_monetary(contract_value_obj) if contract_value_obj else NormalizedMonetary(
+                amount=None, currency=None, status=MonetaryStatus.MISSING_AMOUNT,
+                original_amount=None, original_currency=None)
+            eligible_contract_identities[key] = {
+                'id': cid, 'ocid': ocid, 'award_id': contract.get('award_id'),
+                'status': contract.get('status'), 'contract_status': contract.get('contract_status'),
+                'evidence': contract.get('evidence'), 'award_reference': contract.get('award_reference')
+            }
+            eligible_contract_values[key] = norm
     
-    # Build a map from evidence digest to observation for quick lookup
+    # Build validated active financial relationships (L)
+    # L = current financial links with status 'linked'
+    linked_award_identities = set()      # (ocid, award_id) of awards participating in linked relationships
+    linked_contract_identities = set()   # (ocid, contract_id) of contracts participating in linked relationships
+    linked_relationships = []            # List of validated linked relationships with currency comparison
+    
+    # Build lookup maps for finding ocid from evidence
     from watch_identity import digest
     obs_by_evidence = {}
     for obs in observations:
         obs_digest = digest(obs)
         obs_by_evidence[obs_digest] = obs
     
-    # Build a map from contract evidence (evidence digest) to ocid for looking up canonical contract identity
     contract_evidence_to_ocid = {}
     for obs in observations:
         obs_evidence = digest(obs)
@@ -274,114 +273,169 @@ def _compute_coverage(financial_links: List[Dict], observations: List[Dict]) -> 
             if cid:
                 contract_evidence_to_ocid[obs_evidence] = ocid
     
-    # Process financial links to find linked relationships
-    # Track which awards have already been counted for linked award value to avoid double-counting
-    # Use (ocid, award_id) as key to identify the same economic award across releases
-    counted_linked_awards = set()
-    
+    # Process current financial links to find validated linked relationships
     for fl in current_financial_links:
         if fl.get('status') != 'linked':
             continue
-
+        
         award_id = fl.get('award_id')
         contract = fl.get('contract', {})
         contract_id = contract.get('id')
         contract_evidence = fl.get('contract_evidence')
-
-        # Find the award evidence (use first for linked_award_keys tracking)
+        
+        # Find the award evidence (use first for tracking)
         award_evidence = None
         for ao in fl.get('award_observations', []):
             award_evidence = ao.get('evidence')
             break
-
-        if award_evidence and award_id:
-            linked_award_keys.add((award_evidence, award_id))
-
-        # Use canonical contract identity (ocid, contract_id) for tracking linked contracts
-        # Get ocid from the contract's observation
-        ocid = contract_evidence_to_ocid.get(contract_evidence)
-        if ocid and contract_id:
-            linked_contract_keys.add((ocid, contract_id))
-
-        # Track linked contract value using canonical contract identity
-        # to avoid double-counting republications
-        # Use the canonical current contract value from eligible_contracts (deduplicated latest)
-        if ocid and contract_id:
-            contract_key = (ocid, contract_id)
-            if contract_key not in counted_linked_contracts:
-                counted_linked_contracts.add(contract_key)
-                # Use the deduplicated current contract value, not the historical value from this link
-                if contract_key in contract_id_to_value:
-                    currency, amount = contract_id_to_value[contract_key]
-                    linked_contract_value_by_currency[currency] += amount
         
-        # Find the ocid for this award_id using the FIRST award observation
-        # (which corresponds to the actual linked award)
-        ocid = None
-        award_observations = fl.get('award_observations', [])
-        if award_observations:
-            ao_evidence = award_observations[0].get('evidence')
-            obs = obs_by_evidence.get(ao_evidence)
-            if obs:
-                ocid = obs.get('record', {}).get('ocid', '')
-
-        if award_id and ocid:
+        # Find ocid for the contract
+        ocid = contract_evidence_to_ocid.get(contract_evidence)
+        
+        if award_id and ocid and contract_id:
+            # This is a validated linked relationship
             award_key = (ocid, award_id)
-            if award_key not in counted_linked_awards:
-                counted_linked_awards.add(award_key)
-                # Use the deduplicated eligible_awards value
-                if award_key in award_id_to_value:
-                    currency, amount = award_id_to_value[award_key]
-                    linked_award_value_by_currency[currency] += amount
-
-    # Track unknown values
-    awards_with_unknown_value = 0
-    contracts_with_unknown_value = 0
-    
-    # Compute total award values per currency
-    for award in eligible_awards:
-        # Find award value from observations
-        award_evidence = award.get('evidence')
-        award_id = award.get('award_id')
-        for obs in observations:
-            if obs.get('reference', {}).get('identifier') == award_evidence:
-                for a in obs.get('record', {}).get('awards', []):
-                    if a.get('id') == award_id:
-                        award_value = a.get('value')
-                        if award_value:
-                            currency = _get_currency(award_value)
-                            amount = _normalize_amount(award_value.get('amount'))
-                            if currency and amount is not None:
-                                award_value_by_currency[currency] += amount
-                            else:
-                                # Missing currency or invalid amount
-                                awards_with_unknown_value += 1
-                        else:
-                            # Missing value object entirely
-                            awards_with_unknown_value += 1
+            contract_key = (ocid, contract_id)
+            linked_award_identities.add(award_key)
+            linked_contract_identities.add(contract_key)
+            
+            # Get monetary values for currency comparison
+            award_value_obj = None
+            contract_value_obj = contract.get('value')
+            
+            # Find the award's value from eligible_award_values
+            if award_key in eligible_award_values:
+                # We need the original amount object for comparison
+                for obs in observations:
+                    if obs.get('reference', {}).get('identifier') == award_evidence:
+                        for a in obs.get('record', {}).get('awards', []):
+                            if a.get('id') == award_id:
+                                award_value_obj = a.get('value')
+                                break
                         break
-                break
+            
+            # Compare currencies
+            currency_comparison = compare_currencies(award_value_obj, contract.get('value'))
+            
+            linked_relationships.append({
+                'award_key': award_key,
+                'contract_key': contract_key,
+                'award_id': award_id,
+                'contract_id': contract_id,
+                'ocid': ocid,
+                'currency_comparison': currency_comparison,
+                'award_value_obj': award_value_obj,
+                'contract_value_obj': contract.get('value'),
+            })
     
-    # Compute total contract values per currency
-    for contract in eligible_contracts:
-        contract_value = contract.get('value')
-        if contract_value:
-            currency = _get_currency(contract_value)
-            amount = _normalize_amount(contract_value.get('amount'))
-            if currency and amount is not None:
-                contract_value_by_currency[currency] += amount
-            else:
-                # Missing currency or invalid amount
-                contracts_with_unknown_value += 1
-        else:
-            # Missing value object entirely
-            contracts_with_unknown_value += 1
+    # Define independent economic partitions
+    # A = eligible award identities
+    A = set(eligible_award_identities.keys())
+    C = set(eligible_contract_identities.keys())
+    LA = linked_award_identities
+    LC = linked_contract_identities
+    UA = A - LA
+    UC = C - LC
+    
+    # Validate partition invariants
+    partition_errors = []
+    if not LA.issubset(A):
+        partition_errors.append(f"linked_awards not subset of eligible_awards: {LA - A}")
+    if not LC.issubset(C):
+        partition_errors.append(f"linked_contracts not subset of eligible_contracts: {LC - C}")
+    if LA & UA:
+        partition_errors.append(f"linked_awards intersect unlinked_awards: {LA & UA}")
+    if LC & UC:
+        partition_errors.append(f"linked_contracts intersect unresolved_contracts: {LC & UC}")
+    if LA | UA != A:
+        partition_errors.append(f"linked_awards union unlinked_awards != eligible_awards")
+    if LC | UC != C:
+        partition_errors.append(f"linked_contracts union unresolved_contracts != eligible_contracts")
+    
+    # Verify every linked relationship references eligible endpoints
+    for rel in linked_relationships:
+        if rel['award_key'] not in A:
+            partition_errors.append(f"linked relationship references ineligible award: {rel['award_key']}")
+        if rel['contract_key'] not in C:
+            partition_errors.append(f"linked relationship references ineligible contract: {rel['contract_key']}")
+    
+    # Compute monetary totals independently from each partition
+    # Using Decimal for exact arithmetic
+    
+    # Eligible award values per currency
+    eligible_award_value_by_currency = defaultdict(Decimal)
+    for key, norm in eligible_award_values.items():
+        if norm.amount is not None and norm.currency:
+            eligible_award_value_by_currency[norm.currency] += norm.amount
+    
+    # Linked award values per currency (from linked relationships)
+    linked_award_value_by_currency = defaultdict(Decimal)
+    for rel in linked_relationships:
+        award_key = rel['award_key']
+        if award_key in eligible_award_values:
+            norm = eligible_award_values[award_key]
+            if norm.amount is not None and norm.currency:
+                linked_award_value_by_currency[norm.currency] += norm.amount
+    
+    # Unlinked award values per currency (independently computed from partition)
+    unlinked_award_value_by_currency = defaultdict(Decimal)
+    for key in UA:
+        if key in eligible_award_values:
+            norm = eligible_award_values[key]
+            if norm.amount is not None and norm.currency:
+                unlinked_award_value_by_currency[norm.currency] += norm.amount
+    
+    # Eligible contract values per currency
+    eligible_contract_value_by_currency = defaultdict(Decimal)
+    for key, norm in eligible_contract_values.items():
+        if norm.amount is not None and norm.currency:
+            eligible_contract_value_by_currency[norm.currency] += norm.amount
+    
+    # Linked contract values per currency (from linked relationships)
+    linked_contract_value_by_currency = defaultdict(Decimal)
+    for rel in linked_relationships:
+        contract_key = rel['contract_key']
+        if contract_key in eligible_contract_values:
+            norm = eligible_contract_values[contract_key]
+            if norm.amount is not None and norm.currency:
+                linked_contract_value_by_currency[norm.currency] += norm.amount
+    
+    # Unresolved contract values per currency (independently computed from partition)
+    unresolved_contract_value_by_currency = defaultdict(Decimal)
+    for key in UC:
+        if key in eligible_contract_values:
+            norm = eligible_contract_values[key]
+            if norm.amount is not None and norm.currency:
+                unresolved_contract_value_by_currency[norm.currency] += norm.amount
+    
+    # Track unknown values
+    awards_with_unknown_value = sum(1 for norm in eligible_award_values.values() 
+                                     if not norm.has_known_amount() or not norm.has_known_currency())
+    contracts_with_unknown_value = sum(1 for norm in eligible_contract_values.values() 
+                                        if not norm.has_known_amount() or not norm.has_known_currency())
+    
+    # Build currency comparison details for each linked relationship
+    currency_comparisons = []
+    for rel in linked_relationships:
+        cc = rel['currency_comparison']
+        currency_comparisons.append({
+            'award_id': rel['award_id'],
+            'contract_id': rel['contract_id'],
+            'ocid': rel['ocid'],
+            'award_currency': cc.award_currency,
+            'contract_currency': cc.contract_currency,
+            'award_amount': str(cc.award_amount) if cc.award_amount is not None else None,
+            'contract_amount': str(cc.contract_amount) if cc.contract_amount is not None else None,
+            'status': cc.status,
+            'evidence': cc.evidence,
+            'reason': cc.reason,
+        })
     
     # Calculate coverage ratios
-    total_eligible_awards = len(eligible_awards)
-    total_linked_awards = len(linked_award_keys)
-    total_eligible_contracts = len(eligible_contracts)
-    total_linked_contracts = len(linked_contract_keys)
+    total_eligible_awards = len(A)
+    total_linked_awards = len(LA)
+    total_eligible_contracts = len(C)
+    total_linked_contracts = len(LC)
     
     award_coverage = None
     if total_eligible_awards > 0:
@@ -399,11 +453,11 @@ def _compute_coverage(financial_links: List[Dict], observations: List[Dict]) -> 
             'ratio': str(Decimal(total_linked_contracts) / Decimal(total_eligible_contracts))
         }
     
-    # Value coverage per currency
+    # Value coverage per currency (awards)
     value_coverage = {}
-    all_currencies = set(award_value_by_currency.keys()) | set(linked_award_value_by_currency.keys())
+    all_currencies = set(eligible_award_value_by_currency.keys()) | set(linked_award_value_by_currency.keys())
     for currency in all_currencies:
-        total = award_value_by_currency.get(currency, Decimal('0'))
+        total = eligible_award_value_by_currency.get(currency, Decimal('0'))
         linked = linked_award_value_by_currency.get(currency, Decimal('0'))
         if total > 0:
             value_coverage[currency] = {
@@ -419,23 +473,34 @@ def _compute_coverage(financial_links: List[Dict], observations: List[Dict]) -> 
                 'note': 'denominator_zero'
             }
     
-    # Unlinked award value
+    # Unlinked award value (independently computed)
     unlinked_award_value = {}
-    for currency in award_value_by_currency:
-        total = award_value_by_currency.get(currency, Decimal('0'))
+    for currency in eligible_award_value_by_currency:
+        total = eligible_award_value_by_currency.get(currency, Decimal('0'))
         linked = linked_award_value_by_currency.get(currency, Decimal('0'))
-        unlinked_award_value[currency] = total - linked
+        unlinked = unlinked_award_value_by_currency.get(currency, Decimal('0'))
+        # Verify conservation
+        if total != linked + unlinked:
+            # This should not happen with independent computation
+            pass
+        unlinked_award_value[currency] = str(unlinked)
     
-    # Unresolved contract value
+    # Unresolved contract value (independently computed)
     unresolved_contract_value = {}
-    for currency in contract_value_by_currency:
-        total = contract_value_by_currency.get(currency, Decimal('0'))
+    for currency in eligible_contract_value_by_currency:
+        total = eligible_contract_value_by_currency.get(currency, Decimal('0'))
         linked = linked_contract_value_by_currency.get(currency, Decimal('0'))
-        unresolved_contract_value[currency] = total - linked
+        unresolved = unresolved_contract_value_by_currency.get(currency, Decimal('0'))
+        unresolved_contract_value[currency] = str(unresolved)
     
     # Accounting invariants - verify financial conservation
     invariants_passed = True
     invariant_errors = []
+    
+    # Add partition errors
+    for err in partition_errors:
+        invariants_passed = False
+        invariant_errors.append(f"partition_error: {err}")
     
     # 1. Count invariants: 0 <= linked <= eligible
     if not (0 <= total_linked_awards <= total_eligible_awards):
@@ -460,11 +525,11 @@ def _compute_coverage(financial_links: List[Dict], observations: List[Dict]) -> 
             invariant_errors.append(f"contract_coverage_ratio_invariant_violated: ratio={ratio}")
     
     # 3. Monetary conservation invariants per currency
-    all_currencies = set(award_value_by_currency.keys()) | set(linked_award_value_by_currency.keys()) | set(unlinked_award_value.keys())
+    all_currencies = set(eligible_award_value_by_currency.keys()) | set(linked_award_value_by_currency.keys()) | set(unlinked_award_value_by_currency.keys())
     for currency in all_currencies:
-        total = award_value_by_currency.get(currency, Decimal('0'))
+        total = eligible_award_value_by_currency.get(currency, Decimal('0'))
         linked = linked_award_value_by_currency.get(currency, Decimal('0'))
-        unlinked = unlinked_award_value.get(currency, Decimal('0'))
+        unlinked = unlinked_award_value_by_currency.get(currency, Decimal('0'))
         
         # Value coverage ratio invariant
         if total > 0:
@@ -473,18 +538,18 @@ def _compute_coverage(financial_links: List[Dict], observations: List[Dict]) -> 
                 invariants_passed = False
                 invariant_errors.append(f"award_value_coverage_ratio_invariant_violated [{currency}]: ratio={ratio}")
         
-        # Conservation: total = linked + unlinked
+        # Conservation: total = linked + unlinked (independently verified)
         if total != linked + unlinked:
             invariants_passed = False
             invariant_errors.append(f"award_value_conservation_invariant_violated [{currency}]: total={total} linked={linked} unlinked={unlinked} sum={linked+unlinked}")
     
-    all_currencies_c = set(contract_value_by_currency.keys()) | set(linked_contract_value_by_currency.keys()) | set(unresolved_contract_value.keys())
+    all_currencies_c = set(eligible_contract_value_by_currency.keys()) | set(linked_contract_value_by_currency.keys()) | set(unresolved_contract_value_by_currency.keys())
     for currency in all_currencies_c:
-        total = contract_value_by_currency.get(currency, Decimal('0'))
+        total = eligible_contract_value_by_currency.get(currency, Decimal('0'))
         linked = linked_contract_value_by_currency.get(currency, Decimal('0'))
-        unresolved = unresolved_contract_value.get(currency, Decimal('0'))
+        unresolved = unresolved_contract_value_by_currency.get(currency, Decimal('0'))
         
-        # Conservation: total = linked + unresolved
+        # Conservation: total = linked + unresolved (independently verified)
         if total != linked + unresolved:
             invariants_passed = False
             invariant_errors.append(f"contract_value_conservation_invariant_violated [{currency}]: total={total} linked={linked} unresolved={unresolved} sum={linked+unresolved}")
@@ -497,11 +562,28 @@ def _compute_coverage(financial_links: List[Dict], observations: List[Dict]) -> 
         'unresolved_contract_value': {k: str(v) for k, v in unresolved_contract_value.items()},
         'awards_with_unknown_value': awards_with_unknown_value,
         'contracts_with_unknown_value': contracts_with_unknown_value,
-        'raw_award_values': {k: str(v) for k, v in award_value_by_currency.items()},
-        'raw_contract_values': {k: str(v) for k, v in contract_value_by_currency.items()},
+        'raw_award_values': {k: str(v) for k, v in eligible_award_value_by_currency.items()},
+        'raw_contract_values': {k: str(v) for k, v in eligible_contract_value_by_currency.items()},
         'fully_assessable': awards_with_unknown_value == 0 and contracts_with_unknown_value == 0,
         'invariants_passed': invariants_passed,
         'invariant_errors': invariant_errors,
+        # New: detailed financial comparison data for renderer
+        'currency_comparisons': currency_comparisons,
+        'eligible_award_count': total_eligible_awards,
+        'linked_award_count': total_linked_awards,
+        'eligible_contract_count': total_eligible_contracts,
+        'linked_contract_count': total_linked_contracts,
+        'unlinked_award_count': len(UA),
+        'unresolved_contract_count': len(UC),
+        'partition_validation': {
+            'eligible_awards': len(A),
+            'linked_awards': len(LA),
+            'unlinked_awards': len(UA),
+            'eligible_contracts': len(C),
+            'linked_contracts': len(LC),
+            'unresolved_contracts': len(UC),
+            'partition_errors': partition_errors,
+        },
     }
 
 

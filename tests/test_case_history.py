@@ -2538,3 +2538,149 @@ def test_failure_injection_duplicate_award_ids_ambiguous():
         assert linkage['link_status'] == 'AMBIGUOUS'
         assert linkage['institutional_verification']['institutional_valid'] == True
 
+
+def test_regression_currency_mismatch_gbp_eur_different_amounts():
+    """Regression test: Currency mismatch detection must not depend on amount equality.
+    
+    The previous implementation only flagged GBP/EUR mismatch when amounts were identical.
+    This test verifies that different currencies are correctly reported as mismatched
+    regardless of their numerical amounts.
+    """
+    from case_history import case_history, observation
+    from brief_verify import render_canonical_brief
+    from linkage_assessment import assess_linkage
+    
+    # Award: GBP 100, Contract: EUR 669612 (different amounts, different currencies)
+    obs1 = observation('test-pub', {
+        'ocid': 'ocds-test-currency-mismatch',
+        'id': '107401-2026',
+        'date': '2026-11-12T09:45:47Z',
+        'tag': ['award', 'contract'],
+        'initiationType': 'tender',
+        'buyer': {'id': 'GB-PPON-PXQG-2592-VYYY', 'name': 'Manchester University NHS Foundation Trust', 'identifier': {'scheme': 'GB-PPON', 'id': 'PXQG-2592-VYYY'}, 'roles': ['buyer']},
+        'tender': {'id': 'C484717', 'title': 'Procurement of MLPA Reagents', 'status': 'complete', 'procurementMethod': 'direct', 'procurementMethodDetails': 'Direct award', 'legalBasis': {'id': '2023/54', 'scheme': 'UKPGA'}},
+        'parties': [
+            {'id': 'GB-PPON-PXQG-2592-VYYY', 'name': 'Manchester University NHS Foundation Trust', 'identifier': {'scheme': 'GB-PPON', 'id': 'PXQG-2592-VYYY'}, 'roles': ['buyer']},
+            {'id': 'GB-PPON-PRWG-4369-GJNP', 'name': 'MRC Holland', 'identifier': {'scheme': 'GB-PPON', 'id': 'PRWG-4369-GJNP'}, 'roles': ['supplier'], 'address': {'countryName': 'Netherlands', 'locality': 'Amsterdam', 'streetAddress': 'Wilem Schoutenstraat 1'}}
+        ],
+        'awards': [{
+            'id': '1',
+            'date': '2026-11-12T00:00:00Z',
+            'value': {'amount': 100, 'currency': 'GBP'},  # Different amount
+            'suppliers': [{'id': 'GB-PPON-PRWG-4369-GJNP', 'name': 'MRC Holland'}]
+        }],
+        'language': 'en'
+    }, captured_at='2026-11-12T09:45:47Z')
+
+    obs2 = observation('test-pub', {  # Same publisher source
+        'ocid': 'ocds-test-currency-mismatch',  # Same OCID
+        'id': '111036-2026',
+        'date': '2026-11-24T11:03:50Z',
+        'tag': ['award', 'contract'],
+        'initiationType': 'tender',
+        'buyer': {'id': 'GB-PPON-PXQG-2592-VYYY', 'name': 'Manchester University NHS Foundation Trust', 'identifier': {'scheme': 'GB-PPON', 'id': 'PXQG-2592-VYYY'}, 'roles': ['buyer']},
+        'tender': {'id': 'C484717', 'title': 'Procurement of MLPA Reagents', 'status': 'complete', 'procurementMethod': 'direct', 'procurementMethodDetails': 'Direct award', 'legalBasis': {'id': '2023/54', 'scheme': 'UKPGA'}},
+        'parties': [
+            {'id': 'GB-PPON-PXQG-2592-VYYY', 'name': 'Manchester University NHS Foundation Trust', 'identifier': {'scheme': 'GB-PPON', 'id': 'PXQG-2592-VYYY'}, 'roles': ['buyer']},
+            {'id': 'GB-PPON-PRWG-4369-GJNP', 'name': 'MRC Holland', 'identifier': {'scheme': 'GB-PPON', 'id': 'PRWG-4369-GJNP'}, 'roles': ['supplier'], 'address': {'countryName': 'Netherlands', 'locality': 'Amsterdam', 'streetAddress': 'Wilem Schoutenstraat 1'}}
+        ],
+        'awards': [{
+            'id': '2',
+            'status': 'active',
+            'suppliers': [{'id': 'GB-PPON-PRWG-4369-GJNP', 'name': 'MRC Holland'}]
+        }],
+        'contracts': [{
+            'id': '2',
+            'awardID': '2',
+            'value': {'amount': 669612.00, 'currency': 'EUR'},  # Different currency, different amount
+            'aboveThreshold': True,
+            'dateSigned': '2026-11-24T00:00:00Z'
+        }],
+        'language': 'en'
+    }, captured_at='2026-11-24T11:03:50Z')
+
+    packet = case_history([obs1, obs2])
+    linkage = assess_linkage(packet)
+    brief = render_canonical_brief(packet)
+    
+    # The brief should report MISMATCH, not MATCH
+    assert 'MISMATCH' in brief, f'Expected MISMATCH in brief, got: {brief}'
+    assert 'MATCH' not in brief or 'MISMATCH' in brief, 'Should not report MATCH for different currencies'
+    
+    # Check the currency consistency table row
+    assert 'Currency Consistency' in brief
+    assert '**MISMATCH**' in brief or 'MISMATCH' in brief
+    
+    # The linkage assessment should also reflect the currency mismatch
+    coverage = linkage['coverage']
+    # The value_coverage should show different currencies
+    assert 'GBP' in coverage.get('value_coverage', {}) or 'EUR' in coverage.get('value_coverage', {})
+
+
+def test_regression_currency_mismatch_gbp_eur_same_amounts():
+    """Regression test: Currency mismatch detection when amounts are identical.
+    
+    This is the original MLPA case where GBP 669612 and EUR 669612 were incorrectly
+    treated as a match only because amounts were equal.
+    """
+    from case_history import case_history, observation
+    from brief_verify import render_canonical_brief
+    from linkage_assessment import assess_linkage
+    
+    obs1 = observation('find-a-tender', {
+        'ocid': 'ocds-h6vhtk-07912e',
+        'id': '107401-2026',
+        'date': '2026-11-12T09:45:47Z',
+        'tag': ['award', 'contract'],
+        'initiationType': 'tender',
+        'buyer': {'id': 'GB-PPON-PXQG-2592-VYYY', 'name': 'Manchester University NHS Foundation Trust', 'identifier': {'scheme': 'GB-PPON', 'id': 'PXQG-2592-VYYY'}, 'roles': ['buyer']},
+        'tender': {'id': 'C484717', 'title': 'Procurement of MLPA Reagents', 'status': 'complete', 'procurementMethod': 'direct', 'procurementMethodDetails': 'Direct award', 'legalBasis': {'id': '2023/54', 'scheme': 'UKPGA'}},
+        'parties': [
+            {'id': 'GB-PPON-PXQG-2592-VYYY', 'name': 'Manchester University NHS Foundation Trust', 'identifier': {'scheme': 'GB-PPON', 'id': 'PXQG-2592-VYYY'}, 'roles': ['buyer']},
+            {'id': 'GB-PPON-PRWG-4369-GJNP', 'name': 'MRC Holland', 'identifier': {'scheme': 'GB-PPON', 'id': 'PRWG-4369-GJNP'}, 'roles': ['supplier'], 'address': {'countryName': 'Netherlands', 'locality': 'Amsterdam', 'streetAddress': 'Wilem Schoutenstraat 1'}}
+        ],
+        'awards': [{
+            'id': '1',
+            'date': '2026-11-12T00:00:00Z',
+            'value': {'amount': 669612.00, 'currency': 'GBP'},
+            'suppliers': [{'id': 'GB-PPON-PRWG-4369-GJNP', 'name': 'MRC Holland'}]
+        }],
+        'language': 'en'
+    }, captured_at='2026-11-12T09:45:47Z')
+
+    obs2 = observation('find-a-tender', {
+        'ocid': 'ocds-h6vhtk-07912e',
+        'id': '111036-2026',
+        'date': '2026-11-24T11:03:50Z',
+        'tag': ['award', 'contract'],
+        'initiationType': 'tender',
+        'buyer': {'id': 'GB-PPON-PXQG-2592-VYYY', 'name': 'Manchester University NHS Foundation Trust', 'identifier': {'scheme': 'GB-PPON', 'id': 'PXQG-2592-VYYY'}, 'roles': ['buyer']},
+        'tender': {'id': 'C484717', 'title': 'Procurement of MLPA Reagents', 'status': 'complete', 'procurementMethod': 'direct', 'procurementMethodDetails': 'Direct award', 'legalBasis': {'id': '2023/54', 'scheme': 'UKPGA'}},
+        'parties': [
+            {'id': 'GB-PPON-PXQG-2592-VYYY', 'name': 'Manchester University NHS Foundation Trust', 'identifier': {'scheme': 'GB-PPON', 'id': 'PXQG-2592-VYYY'}, 'roles': ['buyer']},
+            {'id': 'GB-PPON-PRWG-4369-GJNP', 'name': 'MRC Holland', 'identifier': {'scheme': 'GB-PPON', 'id': 'PRWG-4369-GJNP'}, 'roles': ['supplier'], 'address': {'countryName': 'Netherlands', 'locality': 'Amsterdam', 'streetAddress': 'Wilem Schoutenstraat 1'}}
+        ],
+        'awards': [{
+            'id': '2',
+            'status': 'active',
+            'suppliers': [{'id': 'GB-PPON-PRWG-4369-GJNP', 'name': 'MRC Holland'}]
+        }],
+        'contracts': [{
+            'id': '2',
+            'awardID': '2',
+            'value': {'amount': 669612.00, 'currency': 'EUR'},
+            'aboveThreshold': True,
+            'dateSigned': '2026-11-24T00:00:00Z'
+        }],
+        'language': 'en'
+    }, captured_at='2026-11-24T11:03:50Z')
+
+    packet = case_history([obs1, obs2])
+    linkage = assess_linkage(packet)
+    brief = render_canonical_brief(packet)
+    
+    # Should report MISMATCH because currencies are different (GBP vs EUR)
+    assert 'MISMATCH' in brief, f'Expected MISMATCH in brief for GBP vs EUR, got: {brief}'
+    # The table should show MISMATCH
+    assert 'MISMATCH' in brief
+

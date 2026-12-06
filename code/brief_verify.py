@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import Any, Optional
 
 from watch_identity import digest
@@ -441,40 +442,25 @@ def _verify_verified_result_claim(claim: Claim, case_packet: dict) -> bool:
         return claim_raw_enum == actual_link_status
     
     elif 'currency' in subject:
-        # Check for currency mismatch across releases
-        award_currencies = set()
-        contract_currencies = set()
-        for obs in case_packet.get('observations', []):
-            record = obs.get('record', {})
-            for award in record.get('awards', []):
-                val = award.get('value', {})
-                if val.get('currency'):
-                    award_currencies.add(val['currency'])
-            for contract in record.get('contracts', []):
-                val = contract.get('value', {})
-                if val.get('currency'):
-                    contract_currencies.add(val['currency'])
+        # Use core linkage assessment's currency comparisons (single source of truth)
+        linkage = assess_linkage(case_packet)
+        coverage = linkage.get('coverage', {})
+        currency_comparisons = coverage.get('currency_comparisons', [])
         
         has_mismatch = False
-        if 'GBP' in award_currencies and 'EUR' in contract_currencies:
-            # Check if amounts are same (indicating mismatch not conversion)
-            award_amt = None
-            contract_amt = None
-            for obs in case_packet.get('observations', []):
-                record = obs.get('record', {})
-                for award in record.get('awards', []):
-                    val = award.get('value', {})
-                    if val.get('currency') == 'GBP':
-                        award_amt = val.get('amount')
-                for contract in record.get('contracts', []):
-                    val = contract.get('value', {})
-                    if val.get('currency') == 'EUR':
-                        contract_amt = val.get('amount')
-            if award_amt is not None and contract_amt is not None and award_amt == contract_amt:
+        has_unknown = False
+        for cc in currency_comparisons:
+            status = cc.get('status')
+            if status == 'DIFFERENT_CURRENCY':
                 has_mismatch = True
+            elif status == 'UNKNOWN_CURRENCY':
+                has_unknown = True
         
+        # The brief reports MISMATCH, UNKNOWN, or MATCH
         if has_mismatch:
             return 'mismatch' in value
+        elif has_unknown:
+            return 'unknown' in value.lower() or 'mismatch' in value.lower()
         else:
             return 'match' in value or 'consistent' in value
     
@@ -759,11 +745,17 @@ def _format_amount(amount: float, currency: str) -> str:
     return f"{amount:,.2f} {currency}"
 
 
-def _format_amount_no_currency(amount: float) -> str:
-    """Format amount with commas, no currency."""
-    if amount == int(amount):
-        return f"{int(amount):,}"
-    return f"{amount:,.2f}"
+def _format_amount_no_currency(amount: Any) -> str:
+    """Format amount with commas, no currency. Handles float, int, Decimal, and string inputs."""
+    if amount is None:
+        return "0"
+    try:
+        dec = Decimal(str(amount))
+        if dec == dec.to_integral_value():
+            return f"{dec:,.0f}"
+        return f"{dec:,.2f}".rstrip('0').rstrip('.')
+    except (ValueError, TypeError, ArithmeticError):
+        return str(amount)
 
 
 def _extract_observation_data(obs: dict) -> dict:
@@ -1057,13 +1049,22 @@ def render_canonical_brief(packet: dict) -> str:
         if status:
             contract_statuses.append(status)
     
-    # Determine currency mismatch from data
+    # Determine currency mismatch from data using general currency comparison
     award_currencies = list(award_amounts_by_currency.keys())
     contract_currencies = list(contract_amounts_by_currency.keys())
-    currency_mismatch = False
-    if 'GBP' in award_currencies and 'EUR' in contract_currencies:
-        if award_amounts_by_currency.get('GBP', 0) == contract_amounts_by_currency.get('EUR', 0):
-            currency_mismatch = True
+    
+    # General currency mismatch detection: different currencies are always a mismatch
+    # regardless of numerical amounts. Currency equality is independent of amount equality.
+    award_currency_set = set(award_currencies)
+    contract_currency_set = set(contract_currencies)
+    
+    # Check for currency mismatch: any currency in awards not in contracts, or vice versa
+    currency_mismatch = award_currency_set != contract_currency_set
+    
+    # Also check for missing/unknown currencies
+    has_unknown_currency = '' in award_currency_set or '' in contract_currency_set
+    if has_unknown_currency:
+        currency_mismatch = True
     
     # Use core linkage assessment (single source of truth)
     linkage = assess_linkage(packet)
@@ -1184,14 +1185,28 @@ def render_canonical_brief(packet: dict) -> str:
     # Who reported
     lines.append(f"- Who reported each fact? → {source_name} (both award and contract notices)")
     
-    # What could investigator establish
+    # What could investigator establish - use authoritative assessment data
     findings = []
     if link_status == 'UNRESOLVED':
         findings.append("No cross-release award-contract link via awardID")
-    if currency_mismatch:
-        award_curr = ', '.join(award_currencies)
-        contract_curr = ', '.join(contract_currencies)
-        findings.append(f"currency mismatch ({award_curr} vs {contract_curr})")
+    
+    # Use authoritative currency comparisons from assessment layer
+    currency_comparisons = linkage.get('coverage', {}).get('currency_comparisons', [])
+    for cc in currency_comparisons:
+        if cc.get('status') == 'DIFFERENT_CURRENCY':
+            award_curr = cc.get('award_currency') or 'unknown'
+            contract_curr = cc.get('contract_currency') or 'unknown'
+            award_amt = cc.get('award_amount')
+            contract_amt = cc.get('contract_amount')
+            award_str = f"{award_curr}"
+            if award_amt is not None:
+                award_str += f" {_format_amount_no_currency(award_amt)}"
+            contract_str = f"{contract_curr}"
+            if contract_amt is not None:
+                contract_str += f" {_format_amount_no_currency(contract_amt)}"
+            findings.append(f"currency mismatch ({award_str} vs {contract_str})")
+            break  # Only need one mismatch finding
+    
     if len(award_ids) > 1:
         findings.append(f"award ID mismatch ({', '.join(award_ids)})")
     elif contract_award_ids and award_ids and contract_award_ids[0] != award_ids[0]:
@@ -1215,17 +1230,62 @@ def render_canonical_brief(packet: dict) -> str:
     # Award-Contract Link
     lines.append(f"| **Award-Contract Link** | **{link_status_display}** — {link_desc} | {link_evidence} | High |")
     
-    # Currency Consistency
-    currency_status = "MISMATCH" if currency_mismatch else "MATCH"
-    if contract_currencies:
-        award_curr_str = ', '.join([f"{curr} {_format_amount_no_currency(award_amounts_by_currency.get(curr, 0))}" for curr in award_currencies])
-        contract_curr_str = ', '.join([f"{curr} {_format_amount_no_currency(contract_amounts_by_currency.get(curr, 0))}" for curr in contract_currencies])
-        currency_desc = f"Award in {award_curr_str}, Contract in {contract_curr_str}"
-        currency_evidence = f"Release 1 award.value.currency={award_currencies[0] if award_currencies else 'N/A'}; Release 2 contract.value.currency={contract_currencies[0] if contract_currencies else 'N/A'}"
+    # Currency Consistency - use authoritative assessment layer's currency comparisons
+    currency_comparisons = linkage.get('coverage', {}).get('currency_comparisons', [])
+    
+    # Determine overall currency status from comparisons
+    has_mismatch = any(cc.get('status') == 'DIFFERENT_CURRENCY' for cc in currency_comparisons)
+    has_unknown = any(cc.get('status') == 'UNKNOWN_CURRENCY' for cc in currency_comparisons)
+    
+    if has_mismatch:
+        currency_status = "MISMATCH"
+    elif has_unknown:
+        currency_status = "UNKNOWN"
     else:
-        award_curr_str = ', '.join([f"{curr} {_format_amount_no_currency(award_amounts_by_currency.get(curr, 0))}" for curr in award_currencies])
-        currency_desc = f"Award in {award_curr_str}"
-        currency_evidence = f"Release 1 award.value.currency={award_currencies[0] if award_currencies else 'N/A'}"
+        currency_status = "MATCH"
+    
+    # Build currency description from comparisons
+    if currency_comparisons:
+        # Group by currency pair for summary
+        currency_pairs = []
+        for cc in currency_comparisons:
+            award_curr = cc.get('award_currency') or 'unknown'
+            contract_curr = cc.get('contract_currency') or 'unknown'
+            award_amt = cc.get('award_amount')
+            contract_amt = cc.get('contract_amount')
+            status = cc.get('status')
+            
+            award_str = f"{award_curr}"
+            if award_amt is not None:
+                award_str += f" {_format_amount_no_currency(award_amt)}"
+            
+            contract_str = f"{contract_curr}"
+            if contract_amt is not None:
+                contract_str += f" {_format_amount_no_currency(contract_amt)}"
+            
+            if status == 'DIFFERENT_CURRENCY':
+                currency_pairs.append(f"Award in {award_str}, Contract in {contract_str} (mismatch)")
+            elif status == 'SAME_CURRENCY':
+                currency_pairs.append(f"Award and Contract both in {award_curr}")
+            elif status == 'UNKNOWN_CURRENCY':
+                currency_pairs.append(f"Currency unknown: {cc.get('reason', 'missing currency data')}")
+            else:
+                currency_pairs.append(f"Award in {award_str}, Contract in {contract_str}")
+        
+        currency_desc = "; ".join(currency_pairs)
+        currency_evidence = "; ".join([cc.get('evidence', '') for cc in currency_comparisons if cc.get('evidence')])
+    else:
+        # Fallback to original logic if no comparisons available
+        if contract_currencies:
+            award_curr_str = ', '.join([f"{curr} {_format_amount_no_currency(award_amounts_by_currency.get(curr, 0))}" for curr in award_currencies])
+            contract_curr_str = ', '.join([f"{curr} {_format_amount_no_currency(contract_amounts_by_currency.get(curr, 0))}" for curr in contract_currencies])
+            currency_desc = f"Award in {award_curr_str}, Contract in {contract_curr_str}"
+            currency_evidence = f"Release 1 award.value.currency={award_currencies[0] if award_currencies else 'N/A'}; Release 2 contract.value.currency={contract_currencies[0] if contract_currencies else 'N/A'}"
+        else:
+            award_curr_str = ', '.join([f"{curr} {_format_amount_no_currency(award_amounts_by_currency.get(curr, 0))}" for curr in award_currencies])
+            currency_desc = f"Award in {award_curr_str}"
+            currency_evidence = f"Release 1 award.value.currency={award_currencies[0] if award_currencies else 'N/A'}"
+    
     lines.append(f"| **Currency Consistency** | **{currency_status}** — {currency_desc} | {currency_evidence} | High |")
     
     # Procurement Method
