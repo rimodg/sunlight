@@ -61,6 +61,7 @@ def case_history(observations, *, published_by=None, known_by=None, reviews=()):
     versions = sorted(timeline, key=order)
     findings, changes = _timing_history(timeline, versions, order)
     award_sources = defaultdict(list)
+    award_status_by_id = {}  # Track award status by (evidence, award_id)
     contract_events = []
     for key in versions:
         trace = release_finance(timeline[key]['record'])
@@ -68,12 +69,35 @@ def case_history(observations, *, published_by=None, known_by=None, reviews=()):
             aid = award['award_id']
             if isinstance(aid, str) and aid.strip():
                 award_sources[aid].append({'evidence': key, 'path': award['award_path']})
+                # Track award status for cancellation checking
+                award_status_by_id[(key, aid)] = award.get('status')
             contract_events.extend((key, aid, c) for c in award['linked_contracts'])
         contract_events.extend((key, c['award_reference'], c) for c in trace['unresolved_contracts'])
     contract_refs = defaultdict(lambda: defaultdict(list))
     for evidence_id, aid, contract in contract_events:
         if isinstance(contract['id'], str) and isinstance(aid, str) and aid:
             contract_refs[contract['id']][aid].append({'evidence': evidence_id, 'path': contract['path'] + '/awardID'})
+    def _contract_link_status(contract, aid, matches, candidates, inferred, evidence_key, award_status_by_id):
+        """Determine the linkage status for a contract, considering cancellation."""
+        contract_status = contract.get('status')
+        # Cancelled contracts are not actively linked
+        if contract_status == 'cancelled':
+            return 'cancelled'
+        # Cancelled awards are not valid active endpoints
+        # Check if any of the matching awards are cancelled
+        for match in matches:
+            match_evidence = match.get('evidence')
+            if match_evidence and aid:
+                award_status = award_status_by_id.get((match_evidence, aid))
+                if award_status == 'cancelled':
+                    return 'cancelled'
+        if ambiguous or len(candidates) > 1:
+            return 'ambiguous'
+        elif matches:
+            return 'linked'
+        else:
+            return 'unresolved'
+
     links = []
     for key, aid, contract in contract_events:
         inferred = False
@@ -85,8 +109,9 @@ def case_history(observations, *, published_by=None, known_by=None, reviews=()):
                 inferred = True
         matches = award_sources.get(aid, []) if isinstance(aid, str) else []
         ambiguous = len({m['evidence'] for m in matches}) != len(matches)
+        status = _contract_link_status(contract, aid, matches, candidates, inferred, key, award_status_by_id)
         links.append({'contract_evidence': key, 'contract': contract, 'award_id': aid,
-                      'status': 'ambiguous' if ambiguous or len(candidates) > 1 else 'linked' if matches else 'unresolved',
+                      'status': status,
                       'basis': 'same_contract_id' if inferred else 'published_award_reference',
                       'contract_award_references': dict(candidates), 'award_observations': matches})
     visible = {f['id'] for f in findings}
@@ -392,7 +417,21 @@ if __name__ == '__main__':
                     if assessment_sha256 != computed_assessment_digest:
                         print('ERROR: assessment_sha256 mismatch: declared=' + assessment_sha256 + ' computed=' + computed_assessment_digest)
                         exit(1)
-                    print(f'Assessment digest verified: {assessment_sha256}')
+                    print('Assessment digest verified: ' + assessment_sha256)
+                    
+                    # 9b. Verify institutional verification decision
+                    institutional_verification = linkage.get('institutional_verification')
+                    if not institutional_verification:
+                        print('ERROR: assessment missing institutional_verification decision')
+                        exit(1)
+                    if not institutional_verification.get('institutional_valid', False):
+                        failed = institutional_verification.get('failed_conditions', [])
+                        print('ERROR: Institutional verification failed: ' + '; '.join(failed))
+                        for cond in institutional_verification.get('conditions', []):
+                            if not cond.get('success', True):
+                                print('  Failed condition: ' + cond.get('condition') + ' - ' + cond.get('diagnostic'))
+                        exit(1)
+                    print('Institutional verification decision verified: VALID')
                     
                     # 10. Verify brief SHA-256
                     brief_sha256 = brief_verification.get('brief_sha256')
