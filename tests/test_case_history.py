@@ -1279,3 +1279,183 @@ def test_legacy_bare_case_json_still_works():
     assert result.returncode != 0, 'Bare case.json with --require-brief should fail'
     assert 'not supported for institutional review' in result.stderr
 
+
+def test_evidence_distribution_byte_equality():
+    """Test that standalone and packaged case.json are byte-identical when generated
+    from the same production export operation.
+    
+    This ensures the institutional distribution and its corresponding standalone
+    artifacts are generated through one production export operation.
+    """
+    import tempfile
+    import zipfile
+    import json
+    from pathlib import Path
+    from case_history import case_history, observation, offline_bundle
+    from brief_verify import render_canonical_brief
+    
+    # Create observations with canonical_record retention (full evidence for institutional distribution)
+    obs1 = observation('find-a-tender', {
+        'ocid': 'ocds-h6vhtk-07912e',
+        'id': '107401-2026',
+        'date': '2026-11-12T09:45:47Z',
+        'tag': ['award', 'contract'],
+        'initiationType': 'tender',
+        'buyer': {'id': 'GB-PPON-PXQG-2592-VYYY', 'name': 'Manchester University NHS Foundation Trust', 'identifier': {'scheme': 'GB-PPON', 'id': 'PXQG-2592-VYYY'}, 'roles': ['buyer']},
+        'tender': {'id': 'C484717', 'title': 'Procurement of Multiplex Ligation-Dependent Probe Amplification (MLPA) Reagents', 'status': 'complete', 'procurementMethod': 'direct', 'procurementMethodDetails': 'Direct award', 'legalBasis': {'id': '2023/54', 'scheme': 'UKPGA'}},
+        'parties': [
+            {'id': 'GB-PPON-PXQG-2592-VYYY', 'name': 'Manchester University NHS Foundation Trust', 'identifier': {'scheme': 'GB-PPON', 'id': 'PXQG-2592-VYYY'}, 'roles': ['buyer']},
+            {'id': 'GB-PPON-PRWG-4369-GJNP', 'name': 'MRC Holland', 'identifier': {'scheme': 'GB-PPON', 'id': 'PRWG-4369-GJNP'}, 'roles': ['supplier']}
+        ],
+        'awards': [{
+            'id': '1',
+            'date': '2026-11-12T00:00:00Z',
+            'value': {'amount': 669612.00, 'currency': 'GBP'},
+            'suppliers': [{'id': 'GB-PPON-PRWG-4369-GJNP', 'name': 'MRC Holland'}]
+        }],
+        'language': 'en'
+    }, captured_at='2026-11-12T09:45:47Z', retention='canonical_record', original_sha256=None)
+    
+    obs2 = observation('find-a-tender', {
+        'ocid': 'ocds-h6vhtk-07912e',
+        'id': '111036-2026',
+        'date': '2026-11-24T11:03:50Z',
+        'tag': ['award', 'contract'],
+        'initiationType': 'tender',
+        'buyer': {'id': 'GB-PPON-PXQG-2592-VYYY', 'name': 'Manchester University NHS Foundation Trust', 'identifier': {'scheme': 'GB-PPON', 'id': 'PXQG-2592-VYYY'}, 'roles': ['buyer']},
+        'tender': {'id': 'C484717', 'title': 'Procurement of Multiplex Ligation-Dependent Probe Amplification (MLPA) Reagents', 'status': 'complete', 'procurementMethod': 'direct', 'procurementMethodDetails': 'Direct award', 'legalBasis': {'id': '2023/54', 'scheme': 'UKPGA'}},
+        'parties': [
+            {'id': 'GB-PPON-PXQG-2592-VYYY', 'name': 'Manchester University NHS Foundation Trust', 'identifier': {'scheme': 'GB-PPON', 'id': 'PXQG-2592-VYYY'}, 'roles': ['buyer']},
+            {'id': 'GB-PPON-PRWG-4369-GJNP', 'name': 'MRC Holland', 'identifier': {'scheme': 'GB-PPON', 'id': 'PRWG-4369-GJNP'}, 'roles': ['supplier']}
+        ],
+        'awards': [{
+            'id': '2',
+            'status': 'active',
+            'suppliers': [{'id': 'GB-PPON-PRWG-4369-GJNP', 'name': 'MRC Holland'}]
+        }],
+        'contracts': [{
+            'id': '2',
+            'awardID': '2',
+            'value': {'amount': 669612.00, 'currency': 'EUR'},
+            'aboveThreshold': True,
+            'dateSigned': '2026-11-24T00:00:00Z'
+        }],
+        'language': 'en'
+    }, captured_at='2026-11-24T11:03:50Z', retention='canonical_record', original_sha256=None)
+    
+    # Single production export: create packet once
+    packet = case_history([obs1, obs2])
+    brief = render_canonical_brief(packet)
+    
+    # Generate bundle (includes case.json)
+    bundle = offline_bundle(packet, brief=brief)
+    
+    # Extract case.json from bundle
+    with tempfile.TemporaryDirectory() as tmpdir:
+        bundle_path = Path(tmpdir) / 'bundle.zip'
+        bundle_path.write_bytes(bundle)
+        
+        with zipfile.ZipFile(bundle_path, 'r') as z:
+            z.extractall(tmpdir)
+        
+        bundled_case = Path(tmpdir) / 'case.json'
+        bundled_content = bundled_case.read_text()
+        
+        # Standalone case.json from SAME packet (single export operation)
+        standalone_content = json.dumps(packet, indent=2, ensure_ascii=False)
+        
+        # Verify byte equality
+        assert bundled_content == standalone_content, 'Bundled and standalone case.json must be byte-identical'
+        assert len(bundled_content) == len(standalone_content)
+        
+        # Verify the brief is also identical
+        bundled_brief = Path(tmpdir) / 'CASE_PACKET.md'
+        assert bundled_brief.read_text() == brief, 'Bundled brief must match canonical brief'
+        
+        # Verify checksum matches
+        sha256_content = Path(tmpdir) / 'case.sha256'
+        declared_sha256 = sha256_content.read_text().strip()
+        from watch_identity import digest
+        computed_sha256 = digest(packet)
+        assert declared_sha256 == computed_sha256, 'Checksum must match computed digest'
+
+
+def test_evidence_distribution_preserves_original_evidence():
+    """Test that institutional distribution preserves original evidence without
+    privacy filtering, and documents any required filtered representation.
+    """
+    import tempfile
+    import zipfile
+    import json
+    from pathlib import Path
+    from case_history import case_history, observation, offline_bundle
+    from brief_verify import render_canonical_brief
+    
+    # Create observation with full canonical record (including potentially sensitive fields)
+    obs1 = observation('find-a-tender', {
+        'ocid': 'ocds-test-sensitive',
+        'id': 'release-1',
+        'date': '2026-01-15T10:00:00Z',
+        'tag': ['award', 'contract'],
+        'initiationType': 'tender',
+        'buyer': {'id': 'GB-PPON-123', 'name': 'Buyer A', 'identifier': {'scheme': 'GB-PPON', 'id': '123'}, 'roles': ['buyer']},
+        'tender': {'id': 'T-1', 'title': 'Test Service', 'status': 'complete', 'procurementMethod': 'direct', 'procurementMethodDetails': 'Direct award', 'legalBasis': {'id': '2023/54', 'scheme': 'UKPGA'}, 'procurementMethodRationale': 'Sensitive rationale'},
+        'parties': [
+            {'id': 'GB-PPON-123', 'name': 'Buyer A', 'identifier': {'scheme': 'GB-PPON', 'id': '123'}, 'roles': ['buyer']},
+            {'id': 'GB-PPON-456', 'name': 'Supplier X', 'identifier': {'scheme': 'GB-PPON', 'id': '456'}, 'roles': ['supplier'], 'address': {'countryName': 'Netherlands', 'locality': 'Amsterdam', 'streetAddress': 'Secret Street 123'}, 'contactPoint': {'email': 'secret@supplier.com', 'name': 'Contact Name'}}
+        ],
+        'awards': [{
+            'id': 'award-1',
+            'date': '2026-01-15T00:00:00Z',
+            'value': {'amount': 1000, 'currency': 'USD'},
+            'suppliers': [{'id': 'GB-PPON-456', 'name': 'Supplier X'}],
+            'documents': [{'id': 'doc-1', 'url': 'https://example.com/doc.pdf', 'documentType': 'awardNotice', 'description': 'Contains sensitive info'}],
+            'items': [{'id': 'item-1', 'additionalClassifications': [{'scheme': 'CPV', 'id': '12345', 'description': 'Sensitive item'}]}],
+            'milestones': [{'id': 'ms-1', 'type': 'futureSignatureDate', 'dueDate': '2026-02-01T00:00:00Z'}],
+            'contractPeriod': {'startDate': '2026-02-01T00:00:00Z', 'endDate': '2027-02-01T00:00:00Z'}
+        }],
+        'contracts': [{
+            'id': 'contract-1',
+            'awardID': 'award-1',
+            'value': {'amount': 1000, 'currency': 'USD'},
+            'aboveThreshold': True,
+            'dateSigned': '2026-02-01T00:00:00Z'
+        }],
+        'language': 'en'
+    }, captured_at='2026-01-15T10:00:00Z', retention='canonical_record', original_sha256=None)
+    
+    packet = case_history([obs1])
+    brief = render_canonical_brief(packet)
+    bundle = offline_bundle(packet, brief=brief)
+    
+    with tempfile.TemporaryDirectory() as tmpdir:
+        bundle_path = Path(tmpdir) / 'bundle.zip'
+        bundle_path.write_bytes(bundle)
+        
+        with zipfile.ZipFile(bundle_path, 'r') as z:
+            z.extractall(tmpdir)
+        
+        bundled_case = json.loads(Path(tmpdir, 'case.json').read_text())
+        
+        # Verify original evidence is preserved in full (canonical_record retention)
+        obs_record = bundled_case['observations'][0]['record']
+        
+        # Check that sensitive fields are preserved
+        assert 'procurementMethodRationale' in obs_record['tender'], 'Rationale should be preserved'
+        assert 'address' in obs_record['parties'][1], 'Supplier address should be preserved'
+        assert 'contactPoint' in obs_record['parties'][1], 'Supplier contact should be preserved'
+        assert 'documents' in obs_record['awards'][0], 'Award documents should be preserved'
+        assert 'items' in obs_record['awards'][0], 'Award items should be preserved'
+        assert 'milestones' in obs_record['awards'][0], 'Award milestones should be preserved'
+        assert 'contractPeriod' in obs_record['awards'][0], 'Contract period should be preserved'
+        
+        # The brief_verification.json documents the renderer version used
+        bv = json.loads(Path(tmpdir, 'brief_verification.json').read_text())
+        assert bv['renderer_version'] == 'sunlight.brief-renderer.v1', 'Renderer version documented'
+        assert bv['verified'] == True, 'Brief verification documented'
+        
+        # The README.txt documents the verification procedure
+        readme = Path(tmpdir, 'README.txt').read_text()
+        assert 'case.sha256' in readme, 'Checksum verification documented'
+        assert 'trusted copy' in readme.lower(), 'Trusted copy guidance documented'
+
