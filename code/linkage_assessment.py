@@ -29,36 +29,50 @@ def _get_currency(amount_obj: Any) -> Optional[str]:
 
 
 def _award_key(award: Dict) -> Tuple[str, str]:
-    """Create a unique key for an award: (release_evidence_id, award_id)."""
-    return (award.get('evidence', ''), award.get('award_id', ''))
+    """Create a unique key for an award: (ocid, award_id) to identify the same economic award across releases."""
+    return (award.get('ocid', ''), award.get('award_id', ''))
 
 
 def _contract_key(contract: Dict) -> Tuple[str, str]:
-    """Create a unique key for a contract: (release_evidence_id, contract_id)."""
-    return (contract.get('evidence', ''), contract.get('id', ''))
+    """Create a unique key for a contract: (ocid, contract_id)."""
+    return (contract.get('ocid', ''), contract.get('id', ''))
 
 
 def _deduplicate_awards(awards: List[Dict]) -> List[Dict]:
-    """Deduplicate awards by (evidence, award_id) - keep first occurrence."""
-    seen = set()
-    unique = []
+    """Deduplicate awards by (ocid, award_id) - keep the latest/most complete version."""
+    # Group by (ocid, award_id) and keep the one with the most recent evidence date or most complete data
+    groups = defaultdict(list)
     for a in awards:
         key = _award_key(a)
-        if key not in seen:
-            seen.add(key)
-            unique.append(a)
+        groups[key].append(a)
+    
+    unique = []
+    for key, group in groups.items():
+        # Keep the award with the most recent evidence date, or most complete data
+        best = max(group, key=lambda a: (
+            a.get('evidence_date', ''),  # Prefer more recent
+            len(str(a.get('award_value', ''))),  # Prefer more complete data
+            len(str(a.get('award_path', '')))
+        ))
+        unique.append(best)
     return unique
 
 
 def _deduplicate_contracts(contracts: List[Dict]) -> List[Dict]:
-    """Deduplicate contracts by (evidence, contract_id) - keep first occurrence."""
-    seen = set()
-    unique = []
+    """Deduplicate contracts by (ocid, contract_id) - keep the latest/most complete version."""
+    groups = defaultdict(list)
     for c in contracts:
         key = _contract_key(c)
-        if key not in seen:
-            seen.add(key)
-            unique.append(c)
+        groups[key].append(c)
+    
+    unique = []
+    for key, group in groups.items():
+        best = max(group, key=lambda c: (
+            c.get('evidence_date', ''),
+            len(str(c.get('value', ''))),
+            len(str(c.get('award_reference', '')))
+        ))
+        unique.append(best)
     return unique
 
 
@@ -69,6 +83,8 @@ def _eligible_awards(financial_links: List[Dict], observations: List[Dict]) -> L
     for obs in observations:
         record = obs.get('record', {})
         evidence_id = obs.get('reference', {}).get('identifier')
+        evidence_date = obs.get('reference', {}).get('published_at', '')
+        ocid = record.get('ocid', '')
         for award in record.get('awards', []):
             aid = award.get('id')
             if aid and isinstance(aid, str) and aid.strip():
@@ -85,11 +101,14 @@ def _eligible_awards(financial_links: List[Dict], observations: List[Dict]) -> L
                                 award_path = ao.get('path')
                                 break
                 all_awards.append({
+                    'ocid': ocid,
                     'evidence': obs.get('reference', {}).get('identifier'),
+                    'evidence_date': evidence_date,
                     'award_id': aid,
                     'award_path': award_path,
                     'status': status,
                     'contract_evidence': contract_evidence,
+                    'award_value': award.get('value'),
                 })
     return _deduplicate_awards(all_awards)
 
@@ -100,6 +119,8 @@ def _eligible_contracts(financial_links: List[Dict], observations: List[Dict]) -
     for obs in observations:
         record = obs.get('record', {})
         evidence_id = obs.get('reference', {}).get('identifier')
+        evidence_date = obs.get('reference', {}).get('published_at', '')
+        ocid = record.get('ocid', '')
         for contract in record.get('contracts', []):
             cid = contract.get('id')
             if cid and isinstance(cid, str) and cid.strip():
@@ -115,7 +136,9 @@ def _eligible_contracts(financial_links: List[Dict], observations: List[Dict]) -
                         award_observations = fl.get('award_observations', [])
                         break
                 all_contracts.append({
+                    'ocid': ocid,
                     'evidence': obs.get('reference', {}).get('identifier'),
+                    'evidence_date': evidence_date,
                     'id': cid,
                     'award_id': award_id,
                     'award_reference': contract.get('awardID'),
@@ -155,6 +178,24 @@ def _compute_coverage(financial_links: List[Dict], observations: List[Dict]) -> 
         obs_by_evidence[obs_digest] = obs
     
     # Process financial links to find linked relationships
+    # Track which awards have already been counted for linked value to avoid double-counting
+    # Use (ocid, award_id) as key to identify the same economic award across releases
+    counted_linked_awards = set()
+    
+    # Build a map from award_id to award value from eligible_awards (which are already deduplicated to latest version)
+    # This ensures we use the latest/corrected award value for linked award value calculation
+    award_id_to_value = {}
+    for award in eligible_awards:
+        award_id = award.get('award_id')
+        if award_id:
+            award_value = award.get('award_value')
+            if award_value:
+                ocid = award.get('ocid', '')
+                currency = _get_currency(award_value)
+                amount = _normalize_amount(award_value.get('amount'))
+                if currency and amount is not None:
+                    award_id_to_value[(ocid, award_id)] = (currency, amount)
+    
     for fl in financial_links:
         if fl.get('status') == 'linked':
             award_id = fl.get('award_id')
@@ -162,7 +203,7 @@ def _compute_coverage(financial_links: List[Dict], observations: List[Dict]) -> 
             contract_id = contract.get('id')
             contract_evidence = fl.get('contract_evidence')
             
-            # Find the award evidence
+            # Find the award evidence (use first for linked_award_keys tracking)
             award_evidence = None
             for ao in fl.get('award_observations', []):
                 award_evidence = ao.get('evidence')
@@ -181,19 +222,25 @@ def _compute_coverage(financial_links: List[Dict], observations: List[Dict]) -> 
                 if currency and amount is not None:
                     linked_contract_value_by_currency[currency] += amount
             
-            # Find award value from observations using evidence digest
-            if award_evidence and award_id:
-                obs = obs_by_evidence.get(award_evidence)
+            # Find the ocid for this award_id using the financial link's award observations
+            # The award_observations contain evidence digests that match observation digests
+            ocid = None
+            for ao in fl.get('award_observations', []):
+                ao_evidence = ao.get('evidence')
+                obs = obs_by_evidence.get(ao_evidence)
                 if obs:
-                    for award in obs.get('record', {}).get('awards', []):
-                        if award.get('id') == award_id:
-                            award_value = award.get('value')
-                            if award_value:
-                                currency = _get_currency(award_value)
-                                amount = _normalize_amount(award_value.get('amount'))
-                                if currency and amount is not None:
-                                    linked_award_value_by_currency[currency] += amount
-                            break
+                    ocid = obs.get('record', {}).get('ocid', '')
+                    if ocid:
+                        break
+            
+            if award_id and ocid:
+                award_key = (ocid, award_id)
+                if award_key not in counted_linked_awards:
+                    counted_linked_awards.add(award_key)
+                    # Use the deduplicated eligible_awards value
+                    if award_key in award_id_to_value:
+                        currency, amount = award_id_to_value[award_key]
+                        linked_award_value_by_currency[currency] += amount
     
     # Compute total award values per currency
     for award in eligible_awards:
@@ -491,17 +538,24 @@ def assess_linkage(packet: dict) -> dict:
             award_id_to_releases[aid].append(release_idx)
     
     # Check each contract: if it references an award ID that exists in a different release
-    # AND the contract's release has its own awards (but not this one), that's a mismatch
+    # AND the contract's release has an award with the SAME ID but different data
+    # (indicating a correction/supersession), that's a mismatch.
+    # Simply referencing an award from a different release is a valid cross-release link.
     for obs_idx, obs in enumerate(observations):
-        release_has_own_awards = len(award_ids_by_release[obs_idx]) > 0
+        release_award_ids = award_ids_by_release[obs_idx]
         for contract in obs.get('record', {}).get('contracts', []):
             aid = contract.get('awardID')
             if aid and aid in award_id_to_releases:
                 # Check if this award ID exists in the contract's own release
                 if obs_idx not in award_id_to_releases[aid]:
                     # Award ID exists in other release(s) but not in this contract's release
-                    # Only flag as mismatch if the contract's release has its own awards
-                    if release_has_own_awards:
+                    # This is a valid cross-release link UNLESS the contract's release
+                    # has an award with the SAME ID but different data (correction/supersession)
+                    release_has_same_award_id = aid in release_award_ids
+                    if release_has_same_award_id:
+                        # The contract's release has an award with the same ID
+                        # Check if it's a correction (different data) or just a republication
+                        # For now, flag as unresolved to be safe - this indicates a correction
                         cross_release_unresolved = True
                         break
         if cross_release_unresolved:
