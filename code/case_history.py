@@ -70,7 +70,8 @@ def case_history(observations, *, published_by=None, known_by=None, reviews=()):
             if isinstance(aid, str) and aid.strip():
                 award_sources[aid].append({'evidence': key, 'path': award['award_path']})
                 # Track award status for cancellation checking
-                award_status_by_id[(key, aid)] = award.get('status')
+                # The trace from release_finance uses 'award_status' field
+                award_status_by_id[(key, aid)] = award.get('award_status')
             contract_events.extend((key, aid, c) for c in award['linked_contracts'])
         contract_events.extend((key, c['award_reference'], c) for c in trace['unresolved_contracts'])
     contract_refs = defaultdict(lambda: defaultdict(list))
@@ -187,7 +188,7 @@ def verify_packet(packet):
 SUPPORTED_RENDERER_VERSIONS = {'sunlight.brief-renderer.v1'}
 RENDERER_VERSION = 'sunlight.brief-renderer.v1'
 
-def offline_bundle(packet, brief: str | None = None):
+def offline_bundle(packet, brief: str | None = None, *, require_institutional_valid: bool = True):
     """Package the replay inputs, matching Python verifier, and optional brief together.
     
     If a brief is provided, it is verified against the packet evidence and included
@@ -195,12 +196,24 @@ def offline_bundle(packet, brief: str | None = None):
     not supported by the evidence.
     
     Produces an institutional receipt with full cryptographic binding.
+    
+    Args:
+        packet: The case history packet
+        brief: Optional human-readable brief to verify against evidence
+        require_institutional_valid: If True (default), raise ValueError if institutional
+            verification fails. This prevents exporting invalid accounting.
     """
     # Run linkage assessment and add version to packet
     from linkage_assessment import assess_linkage, ASSESSMENT_VERSION
     linkage = assess_linkage(packet)
     packet_with_assessment = dict(packet, assessment_version=ASSESSMENT_VERSION)
     assessment_digest = digest(linkage)
+    
+    # Check institutional verification - prevent export of invalid accounting
+    institutional_verification = linkage.get('institutional_verification', {})
+    if require_institutional_valid and not institutional_verification.get('institutional_valid', False):
+        failed = institutional_verification.get('failed_conditions', [])
+        raise ValueError(f'Institutional verification failed: {"; ".join(failed)}')
     
     # Verify brief if provided
     if brief is not None:

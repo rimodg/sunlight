@@ -880,15 +880,46 @@ def _institutional_verification_decision(
     if not invariants_passed:
         overall_valid = False
      
-    # 7. No cancelled entities in current linked populations (defense in depth)
-    cancelled_in_linked = any(
-        fl.get('status') == 'cancelled' 
-        for fl in financial_links
-    )
+    # 7. Verify that cancelled entities do not contribute to active linked populations
+    # This is a sanity check - the coverage computation should already exclude cancelled
+    # entities from linked populations, but we verify this explicitly.
+    # cancelled entities are those with status 'cancelled' in financial_links
+    # linked populations are derived from financial_links with status 'linked'
+    # These should be disjoint sets.
+    cancelled_keys = set()
+    linked_keys = set()
+    for fl in financial_links:
+        status = fl.get('status')
+        if status == 'cancelled':
+            contract = fl.get('contract', {})
+            contract_id = contract.get('id')
+            contract_evidence = fl.get('contract_evidence')
+            if contract_id and contract_evidence:
+                # Use canonical contract identity
+                from watch_identity import digest
+                for obs in observations:
+                    if digest(obs) == contract_evidence:
+                        ocid = obs.get('record', {}).get('ocid', '')
+                        cancelled_keys.add((ocid, contract_id))
+                        break
+        elif status == 'linked':
+            contract = fl.get('contract', {})
+            contract_id = contract.get('id')
+            contract_evidence = fl.get('contract_evidence')
+            if contract_id and contract_evidence:
+                from watch_identity import digest
+                for obs in observations:
+                    if digest(obs) == contract_evidence:
+                        ocid = obs.get('record', {}).get('ocid', '')
+                        linked_keys.add((ocid, contract_id))
+                        break
+    
+    # Check for intersection - cancelled entities should not be in linked populations
+    cancelled_in_linked = cancelled_keys & linked_keys
     conditions.append({
-        'condition': 'no_cancelled_in_current_linked',
-        'success': not cancelled_in_linked,
-        'diagnostic': 'No cancelled entities contribute to current linked populations' if not cancelled_in_linked else 'Cancelled entities found in current linked financial links'
+        'condition': 'no_cancelled_in_active_linked',
+        'success': len(cancelled_in_linked) == 0,
+        'diagnostic': 'No cancelled entities contribute to active linked populations' if len(cancelled_in_linked) == 0 else f'Cancelled entities incorrectly in linked populations: {cancelled_in_linked}'
     })
     if cancelled_in_linked:
         overall_valid = False

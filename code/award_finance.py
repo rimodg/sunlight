@@ -29,6 +29,7 @@ def release_finance(record):
         award_id = award.get('id')
         trace = {'ocid': record.get('ocid'), 'release_id': record.get('id'),
                  'award_id': award_id, 'award_path': path, 'award_value': award.get('value'),
+                 'award_status': award.get('status'),
                  'linked_contracts': [], 'transaction_evidence': 'unobserved_in_record'}
         awards.append(trace)
         if _identified(award_id):
