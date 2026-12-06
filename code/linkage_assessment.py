@@ -56,8 +56,11 @@ def assess_linkage(packet: dict) -> dict:
     has_within_release_unresolved = any(fl.get('status') == 'unresolved' for fl in within_release_links)
     has_within_release_ambiguous = any(fl.get('status') == 'ambiguous' for fl in within_release_links)
 
-    # Check for cross-release unresolved: multiple releases with different award IDs
-    # and contract in later release references different award ID than first release
+    # Check for cross-release unresolved: contract references an award ID that exists
+    # in a different release, AND the contract's own release has a DIFFERENT award
+    # (creating ambiguity about which award the contract belongs to).
+    # If the contract's release has NO awards, referencing an award from another
+    # release is a valid cross-release link, not a mismatch.
     cross_release_unresolved = False
     
     # Collect award IDs per release (observation)
@@ -70,17 +73,37 @@ def assess_linkage(packet: dict) -> dict:
                 release_award_ids.append(aid)
         if release_award_ids:
             award_ids_by_release.append(set(release_award_ids))
+        else:
+            award_ids_by_release.append(set())  # Empty set for releases with no awards
     
-    # Cross-release unresolved if different releases have different award IDs
-    if len(award_ids_by_release) > 1:
-        # Check if all releases have the same set of award IDs
-        first_release_awards = award_ids_by_release[0]
-        for release_awards in award_ids_by_release[1:]:
-            if release_awards != first_release_awards:
-                cross_release_unresolved = True
-                break
+    # Build a map of all award IDs to their release indices
+    award_id_to_releases = {}
+    for release_idx, release_awards in enumerate(award_ids_by_release):
+        for aid in release_awards:
+            if aid not in award_id_to_releases:
+                award_id_to_releases[aid] = []
+            award_id_to_releases[aid].append(release_idx)
     
-    # Also check if contracts reference awards not present in any release
+    # Check each contract: if it references an award ID that exists in a different release
+    # AND the contract's release has its own awards (but not this one), that's a mismatch
+    for obs_idx, obs in enumerate(observations):
+        release_has_own_awards = len(award_ids_by_release[obs_idx]) > 0
+        for contract in obs.get('record', {}).get('contracts', []):
+            aid = contract.get('awardID')
+            if aid and aid in award_id_to_releases:
+                # Check if this award ID exists in the contract's own release
+                if obs_idx not in award_id_to_releases[aid]:
+                    # Award ID exists in other release(s) but not in this contract's release
+                    # Only flag as mismatch if the contract's release has its own awards
+                    if release_has_own_awards:
+                        cross_release_unresolved = True
+                        break
+        if cross_release_unresolved:
+            break
+    
+    # Also check if contracts reference awards not present in ANY release
+    # Only flag as cross-release unresolved if there are multiple releases
+    # (for single release, missing award is a within-release issue)
     all_award_ids = set()
     for release_awards in award_ids_by_release:
         all_award_ids.update(release_awards)
@@ -92,12 +115,12 @@ def assess_linkage(packet: dict) -> dict:
             if aid:
                 contract_award_ids.append(aid)
 
-    # Contract referencing non-existent award is only cross-release unresolved if there are multiple releases
-    # Otherwise it's a within-release unresolved (handled by financial_links status)
-    if len(award_ids_by_release) > 1:
+    # Only flag missing awards as cross-release unresolved in multi-release scenarios
+    if len(observations) > 1:
         for caid in contract_award_ids:
             if caid not in all_award_ids:
                 cross_release_unresolved = True
+                break
 
     if not has_contracts:
         # No contracts captured at all

@@ -693,11 +693,14 @@ def _extract_observation_data(obs: dict) -> dict:
             address = party.get('address', {})
             if isinstance(address, dict):
                 supplier_country = address.get('countryName', '')
+            # Build full identifier with scheme
+            full_identifier = f"{supplier_scheme}-{supplier_identifier}" if supplier_scheme and supplier_identifier else supplier_identifier
             suppliers.append({
                 'name': supplier_name,
                 'id': supplier_id,
                 'scheme': supplier_scheme,
                 'identifier': supplier_identifier,
+                'full_identifier': full_identifier,
                 'country': supplier_country
             })
     
@@ -1221,8 +1224,8 @@ def render_canonical_brief(packet: dict) -> str:
                 lines.append(f"  Award: {full_award_id} ({currency} {_format_amount_no_currency(amount)})")
                 lines.append("    │")
                 lines.append(f"    ├─ Published: {published[:10]} ({source_name})")
-                if supplier.get('identifier'):
-                    lines.append(f"    ├─ Supplier: {supplier.get('name', '')} ({supplier.get('identifier', '')})")
+                if supplier.get('full_identifier'):
+                    lines.append(f"    ├─ Supplier: {supplier.get('name', '')} ({supplier.get('full_identifier', '')})")
                 else:
                     lines.append(f"    ├─ Supplier: {supplier.get('name', '')}")
                 lines.append("    └─ Status: No linked contract in this release")

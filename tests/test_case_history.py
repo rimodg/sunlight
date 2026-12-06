@@ -1,9 +1,13 @@
 from copy import deepcopy
 import pytest
+import sys
 from fastapi.testclient import TestClient
 from api import app
 from case_history import case_history, observation, verify_packet
 from watch_identity import digest
+
+# Portable python executable for subprocess tests
+PYTHON_EXE = sys.executable
 
 
 def stamp(day):
@@ -68,7 +72,7 @@ def _real_mlpa_case():
         'tender': {'id': 'C484717', 'title': 'Procurement of Multiplex Ligation-Dependent Probe Amplification (MLPA) Reagents', 'status': 'complete', 'procurementMethod': 'direct', 'procurementMethodDetails': 'Direct award', 'legalBasis': {'id': '2023/54', 'scheme': 'UKPGA'}},
         'parties': [
             {'id': 'GB-PPON-PXQG-2592-VYYY', 'name': 'Manchester University NHS Foundation Trust', 'identifier': {'scheme': 'GB-PPON', 'id': 'PXQG-2592-VYYY'}, 'roles': ['buyer']},
-            {'id': 'GB-PPON-PRWG-4369-GJNP', 'name': 'MRC Holland', 'identifier': {'scheme': 'GB-PPON', 'id': 'PRWG-4369-GJNP'}, 'roles': ['supplier']}
+            {'id': 'GB-PPON-PRWG-4369-GJNP', 'name': 'MRC Holland', 'identifier': {'scheme': 'GB-PPON', 'id': 'PRWG-4369-GJNP'}, 'roles': ['supplier'], 'address': {'countryName': 'Netherlands', 'locality': 'Amsterdam', 'streetAddress': 'Wilem Schoutenstraat 1'}}
         ],
         'awards': [{
             'id': '1',
@@ -90,7 +94,7 @@ def _real_mlpa_case():
         'tender': {'id': 'C484717', 'title': 'Procurement of Multiplex Ligation-Dependent Probe Amplification (MLPA) Reagents', 'status': 'complete', 'procurementMethod': 'direct', 'procurementMethodDetails': 'Direct award', 'legalBasis': {'id': '2023/54', 'scheme': 'UKPGA'}},
         'parties': [
             {'id': 'GB-PPON-PXQG-2592-VYYY', 'name': 'Manchester University NHS Foundation Trust', 'identifier': {'scheme': 'GB-PPON', 'id': 'PXQG-2592-VYYY'}, 'roles': ['buyer']},
-            {'id': 'GB-PPON-PRWG-4369-GJNP', 'name': 'MRC Holland', 'identifier': {'scheme': 'GB-PPON', 'id': 'PRWG-4369-GJNP'}, 'roles': ['supplier']}
+            {'id': 'GB-PPON-PRWG-4369-GJNP', 'name': 'MRC Holland', 'identifier': {'scheme': 'GB-PPON', 'id': 'PRWG-4369-GJNP'}, 'roles': ['supplier'], 'address': {'countryName': 'Netherlands', 'locality': 'Amsterdam', 'streetAddress': 'Wilem Schoutenstraat 1'}}
         ],
         'awards': [{
             'id': '2',
@@ -684,7 +688,13 @@ def test_linkage_cross_release_award_in_r1_contract_in_r2():
 
 
 def test_linkage_cross_release_award_id_mismatch():
-    """Test: Award ID 1 in release 1, Award ID 2 in release 2, contract references ID 2 = unresolved cross-release."""
+    """Test: Award ID 1 in release 1, Award ID 2 in release 2, contract references ID 2 = RESOLVED within-release.
+    
+    This tests the corrected behavior: different awards in different releases is normal
+    for multi-award procurement. The contract in release 2 references award '2' which
+    exists in release 2, so it's a valid within-release link. The different award in
+    release 1 does not create a mismatch.
+    """
     from case_history import case_history, observation
     from linkage_assessment import assess_linkage
     
@@ -722,12 +732,12 @@ def test_linkage_cross_release_award_id_mismatch():
     packet = case_history([obs1, obs2])
     linkage = assess_linkage(packet)
     
-    # The link should be UNRESOLVED due to award ID mismatch across releases
-    assert linkage['link_status'] == 'UNRESOLVED'
-    assert linkage['link_desc'] == 'Cross-release award-contract link unresolved'
-    assert linkage['cross_release_status'] == 'UNRESOLVED'
-    assert 'award ID mismatch' in linkage['cross_release_desc']
-    assert linkage['overall_verdict'] == 'UNRESOLVED — Cross-release award ID mismatch prevents verifiable chain'
+    # The link should be RESOLVED (within-release) - contract references award in its own release
+    assert linkage['link_status'] == 'RESOLVED'
+    assert linkage['link_desc'] == 'Within-release award-contract link resolved'
+    assert linkage['cross_release_status'] == 'NOT_APPLICABLE'
+    assert 'Within-release' in linkage['cross_release_desc']
+    assert linkage['overall_verdict'] == 'RESOLVED — Within-release award-contract chain established'
 
 
 def test_linkage_award_without_contract():
@@ -994,7 +1004,7 @@ def test_verifier_rejects_tampered_checksum():
         # All verification modes should reject tampered checksum
         for mode in [[], ['--require-brief'], ['--institutional']]:
             result = subprocess.run(
-                ['/tmp/sunlight-venv/bin/python', 'code/case_history.py', str(tampered_path)] + mode,
+                [PYTHON_EXE, 'code/case_history.py', str(tampered_path)] + mode,
                 capture_output=True, text=True, cwd='/Users/rimodg/Documents/Codex/2026-11-27/so-i-have-a-list-i/work/sunlight'
             )
             assert result.returncode != 0, f'Mode {mode} should reject tampered checksum'
@@ -1054,11 +1064,11 @@ def test_verifier_rejects_modified_receipt_digests():
         
         # Institutional mode should reject tampered brief digest
         result = subprocess.run(
-            ['/tmp/sunlight-venv/bin/python', 'code/case_history.py', str(tampered_path), '--institutional'],
+            [PYTHON_EXE, 'code/case_history.py', str(tampered_path), '--institutional'],
             capture_output=True, text=True, cwd='/Users/rimodg/Documents/Codex/2026-11-27/so-i-have-a-list-i/work/sunlight'
         )
         assert result.returncode != 0, 'Institutional mode should reject tampered brief digest'
-        assert 'Brief digest mismatch' in result.stdout
+        assert 'brief_sha256 mismatch' in result.stdout
 
 
 def test_verifier_rejects_unsupported_renderer_version():
@@ -1114,7 +1124,7 @@ def test_verifier_rejects_unsupported_renderer_version():
         
         # Institutional mode should reject unsupported renderer version
         result = subprocess.run(
-            ['/tmp/sunlight-venv/bin/python', 'code/case_history.py', str(tampered_path), '--institutional'],
+            [PYTHON_EXE, 'code/case_history.py', str(tampered_path), '--institutional'],
             capture_output=True, text=True, cwd='/Users/rimodg/Documents/Codex/2026-11-27/so-i-have-a-list-i/work/sunlight'
         )
         assert result.returncode != 0, 'Institutional mode should reject unsupported renderer version'
@@ -1169,7 +1179,7 @@ def test_verifier_rejects_missing_receipt():
         
         # Institutional mode should reject missing brief_verification.json
         result = subprocess.run(
-            ['/tmp/sunlight-venv/bin/python', 'code/case_history.py', str(tampered_path), '--institutional'],
+            [PYTHON_EXE, 'code/case_history.py', str(tampered_path), '--institutional'],
             capture_output=True, text=True, cwd='/Users/rimodg/Documents/Codex/2026-11-27/so-i-have-a-list-i/work/sunlight'
         )
         assert result.returncode != 0, 'Institutional mode should reject missing brief_verification.json'
@@ -1226,7 +1236,7 @@ def test_verifier_rejects_altered_brief():
         
         # Institutional mode should reject altered brief
         result = subprocess.run(
-            ['/tmp/sunlight-venv/bin/python', 'code/case_history.py', str(tampered_path), '--institutional'],
+            [PYTHON_EXE, 'code/case_history.py', str(tampered_path), '--institutional'],
             capture_output=True, text=True, cwd='/Users/rimodg/Documents/Codex/2026-11-27/so-i-have-a-list-i/work/sunlight'
         )
         assert result.returncode != 0, 'Institutional mode should reject altered brief'
@@ -1264,7 +1274,7 @@ def test_legacy_bare_case_json_still_works():
     
     # Legacy bare case.json should work without any flags
     result = subprocess.run(
-        ['/tmp/sunlight-venv/bin/python', 'code/case_history.py', case_path],
+        [PYTHON_EXE, 'code/case_history.py', case_path],
         capture_output=True, text=True, cwd='/Users/rimodg/Documents/Codex/2026-11-27/so-i-have-a-list-i/work/sunlight'
     )
     assert result.returncode == 0, 'Legacy bare case.json should work'
@@ -1273,7 +1283,7 @@ def test_legacy_bare_case_json_still_works():
     
     # Legacy bare case.json with --require-brief should fail (not supported)
     result = subprocess.run(
-        ['/tmp/sunlight-venv/bin/python', 'code/case_history.py', case_path, '--require-brief'],
+        [PYTHON_EXE, 'code/case_history.py', case_path, '--require-brief'],
         capture_output=True, text=True, cwd='/Users/rimodg/Documents/Codex/2026-11-27/so-i-have-a-list-i/work/sunlight'
     )
     assert result.returncode != 0, 'Bare case.json with --require-brief should fail'
@@ -1345,7 +1355,10 @@ def test_evidence_distribution_byte_equality():
     
     # Single production export: create packet once
     packet = case_history([obs1, obs2])
-    brief = render_canonical_brief(packet)
+    # Add assessment_version to packet (as offline_bundle does)
+    from linkage_assessment import ASSESSMENT_VERSION
+    packet_with_assessment = dict(packet, assessment_version=ASSESSMENT_VERSION)
+    brief = render_canonical_brief(packet_with_assessment)
     
     # Generate bundle (includes case.json)
     bundle = offline_bundle(packet, brief=brief)
@@ -1362,7 +1375,7 @@ def test_evidence_distribution_byte_equality():
         bundled_content = bundled_case.read_text()
         
         # Standalone case.json from SAME packet (single export operation)
-        standalone_content = json.dumps(packet, indent=2, ensure_ascii=False)
+        standalone_content = json.dumps(packet_with_assessment, indent=2, ensure_ascii=False)
         
         # Verify byte equality
         assert bundled_content == standalone_content, 'Bundled and standalone case.json must be byte-identical'
@@ -1376,7 +1389,7 @@ def test_evidence_distribution_byte_equality():
         sha256_content = Path(tmpdir) / 'case.sha256'
         declared_sha256 = sha256_content.read_text().strip()
         from watch_identity import digest
-        computed_sha256 = digest(packet)
+        computed_sha256 = digest(packet_with_assessment)
         assert declared_sha256 == computed_sha256, 'Checksum must match computed digest'
 
 

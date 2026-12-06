@@ -150,7 +150,10 @@ def _timing_history(timeline, versions, order):
 
 def verify_packet(packet):
     replay = case_history(packet['observations'], published_by=packet['published_by'], known_by=packet['known_by'], reviews=packet['reviews'])
-    if replay != packet:
+    # Strip assessment_version from both for comparison (it's metadata, not part of case history)
+    replay_for_compare = {k: v for k, v in replay.items() if k != 'assessment_version'}
+    packet_for_compare = {k: v for k, v in packet.items() if k != 'assessment_version'}
+    if replay_for_compare != packet_for_compare:
         raise ValueError('Case history replay mismatch')
     return digest(packet)
 
@@ -165,30 +168,69 @@ def offline_bundle(packet, brief: str | None = None):
     If a brief is provided, it is verified against the packet evidence and included
     in the bundle. The bundle verification will fail if the brief contains claims
     not supported by the evidence.
+    
+    Produces an institutional receipt with full cryptographic binding.
     """
-    checksum = verify_packet(packet)
+    # Run linkage assessment and add version to packet
+    from linkage_assessment import assess_linkage, ASSESSMENT_VERSION
+    linkage = assess_linkage(packet)
+    packet_with_assessment = dict(packet, assessment_version=ASSESSMENT_VERSION)
+    assessment_digest = digest(linkage)
     
     # Verify brief if provided
     if brief is not None:
-        brief_result = verify_brief(brief, packet)
+        brief_result = verify_brief(brief, packet_with_assessment)
         if not brief_result.verified:
             raise ValueError(f'Brief verification failed: {brief_result.errors}')
     
+    # Compute checksum on the packet that will be serialized (with assessment_version)
+    checksum = verify_packet(packet_with_assessment)
+    
     output = io.BytesIO()
     with zipfile.ZipFile(output, 'w', zipfile.ZIP_DEFLATED) as archive:
-        archive.writestr('case.json', json.dumps(packet, indent=2, ensure_ascii=False))
+        archive.writestr('case.json', json.dumps(packet_with_assessment, indent=2, ensure_ascii=False))
         archive.writestr('case.sha256', checksum + '\n')
         if brief is not None:
             archive.writestr('CASE_PACKET.md', brief)
-            # Store brief verification result with renderer version
-            brief_result = verify_brief(brief, packet)
-            archive.writestr('brief_verification.json', json.dumps({
+            # Store comprehensive institutional receipt
+            brief_result = verify_brief(brief, packet_with_assessment)
+            brief_digest = digest(brief)
+            
+            # Build evidence manifest digest
+            evidence_manifest = {
+                'observation_count': len(packet_with_assessment.get('observations', [])),
+                'observation_identifiers': [
+                    {
+                        'source': obs['reference']['source'],
+                        'identifier': obs['reference']['identifier'],
+                        'retained_sha256': obs['reference']['retained_sha256']
+                    }
+                    for obs in packet_with_assessment.get('observations', [])
+                ],
+                'financial_links_count': len(packet_with_assessment.get('financial_links', []))
+            }
+            evidence_manifest_digest = digest(evidence_manifest)
+            
+            receipt = {
+                'receipt_schema': 'sunlight.institutional-receipt.v1',
+                'receipt_version': '1.0',
+                'case_schema': packet_with_assessment.get('schema', 'sunlight.case-history.v1'),
+                'case_version': packet_with_assessment.get('schema', 'sunlight.case-history.v1').split('.')[-1],
+                'renderer_version': RENDERER_VERSION,
+                'assessment_version': ASSESSMENT_VERSION,
+                'packet_sha256': checksum,
+                'assessment_sha256': assessment_digest,
+                'brief_sha256': brief_digest,
+                'evidence_manifest_sha256': evidence_manifest_digest,
+                'verification_level': 'institutional',
+                'published_by': packet_with_assessment.get('published_by'),
+                'known_by': packet_with_assessment.get('known_by'),
                 'verified': brief_result.verified,
                 'claims_verified': len(brief_result.claims),
                 'errors': brief_result.errors,
-                'warnings': brief_result.warnings,
-                'renderer_version': RENDERER_VERSION
-            }, indent=2))
+                'warnings': brief_result.warnings
+            }
+            archive.writestr('brief_verification.json', json.dumps(receipt, indent=2))
         archive.writestr('README.txt', 'Run python3 case_history.py case.json and compare the printed digest with case.sha256. '
                          'Keep a separately trusted copy of the digest to detect replacement of the entire bundle.\n')
         for name in ('case_history.py', 'award_finance.py', 'evidence_reference.py', 'watch_identity.py', 'watch_journal.py', 'brief_verify.py', 'linkage_assessment.py'):
@@ -275,7 +317,37 @@ if __name__ == '__main__':
                         print('ERROR: brief_verification.json is malformed')
                         exit(1)
                     
-                    # 4. Verify renderer version
+                    # 4. Verify receipt schema and version
+                    receipt_schema = brief_verification.get('receipt_schema')
+                    if not receipt_schema:
+                        print('ERROR: brief_verification.json missing receipt_schema')
+                        exit(1)
+                    if receipt_schema != 'sunlight.institutional-receipt.v1':
+                        print(f'ERROR: unsupported receipt_schema: {receipt_schema}')
+                        exit(1)
+                    
+                    receipt_version = brief_verification.get('receipt_version')
+                    if not receipt_version:
+                        print('ERROR: brief_verification.json missing receipt_version')
+                        exit(1)
+                    print(f'Receipt schema verified: {receipt_schema} v{receipt_version}')
+                    
+                    # 5. Verify case schema and version
+                    case_schema = brief_verification.get('case_schema')
+                    if not case_schema:
+                        print('ERROR: brief_verification.json missing case_schema')
+                        exit(1)
+                    if case_schema != 'sunlight.case-history.v1':
+                        print(f'ERROR: unsupported case_schema: {case_schema}')
+                        exit(1)
+                    
+                    case_version = brief_verification.get('case_version')
+                    if not case_version:
+                        print('ERROR: brief_verification.json missing case_version')
+                        exit(1)
+                    print(f'Case schema verified: {case_schema} v{case_version}')
+                    
+                    # 6. Verify renderer version
                     renderer_version = brief_verification.get('renderer_version')
                     if not renderer_version:
                         print('ERROR: brief_verification.json missing renderer_version')
@@ -285,40 +357,105 @@ if __name__ == '__main__':
                         exit(1)
                     print(f'Renderer version verified: {renderer_version}')
                     
-                    # 5. Verify assessment version in packet
-                    assessment_version = packet.get('assessment_version')
+                    # 7. Verify assessment version
+                    assessment_version = brief_verification.get('assessment_version')
                     if not assessment_version:
-                        # Check if linkage assessment was run and version is in details
-                        # The assessment version is added by assess_linkage
-                        pass  # Optional for legacy compatibility
-                    else:
-                        expected_version = 'sunlight.linkage-assessment.v1'
-                        if assessment_version != expected_version:
-                            print(f'ERROR: unsupported assessment_version: {assessment_version}')
-                            exit(1)
-                        print(f'Assessment version verified: {assessment_version}')
+                        print('ERROR: brief_verification.json missing assessment_version')
+                        exit(1)
+                    if assessment_version != 'sunlight.linkage-assessment.v1':
+                        print(f'ERROR: unsupported assessment_version: {assessment_version}')
+                        exit(1)
+                    print(f'Assessment version verified: {assessment_version}')
                     
-                    # 6. Verify receipt-to-packet bindings (brief_verification.json verified field)
+                    # 8. Verify packet SHA-256
+                    packet_sha256 = brief_verification.get('packet_sha256')
+                    if not packet_sha256:
+                        print('ERROR: brief_verification.json missing packet_sha256')
+                        exit(1)
+                    if packet_sha256 != case_digest:
+                        print('ERROR: packet_sha256 mismatch: declared=' + packet_sha256 + ' computed=' + case_digest)
+                        exit(1)
+                    print(f'Packet digest verified: {packet_sha256}')
+                    
+                    # 9. Verify assessment SHA-256
+                    assessment_sha256 = brief_verification.get('assessment_sha256')
+                    if not assessment_sha256:
+                        print('ERROR: brief_verification.json missing assessment_sha256')
+                        exit(1)
+                    # Recompute assessment digest
+                    from linkage_assessment import assess_linkage
+                    linkage = assess_linkage(packet)
+                    computed_assessment_digest = digest(linkage)
+                    if assessment_sha256 != computed_assessment_digest:
+                        print('ERROR: assessment_sha256 mismatch: declared=' + assessment_sha256 + ' computed=' + computed_assessment_digest)
+                        exit(1)
+                    print(f'Assessment digest verified: {assessment_sha256}')
+                    
+                    # 10. Verify brief SHA-256
+                    brief_sha256 = brief_verification.get('brief_sha256')
+                    if not brief_sha256:
+                        print('ERROR: brief_verification.json missing brief_sha256')
+                        exit(1)
+                    brief_digest = digest(brief_text)
+                    if brief_sha256 != brief_digest:
+                        print('ERROR: brief_sha256 mismatch: declared=' + brief_sha256 + ' computed=' + brief_digest)
+                        exit(1)
+                    print(f'Brief digest verified: {brief_digest}')
+                    
+                    # 11. Verify evidence manifest SHA-256
+                    evidence_manifest_sha256 = brief_verification.get('evidence_manifest_sha256')
+                    if not evidence_manifest_sha256:
+                        print('ERROR: brief_verification.json missing evidence_manifest_sha256')
+                        exit(1)
+                    # Recompute evidence manifest digest
+                    evidence_manifest = {
+                        'observation_count': len(packet.get('observations', [])),
+                        'observation_identifiers': [
+                            {
+                                'source': obs['reference']['source'],
+                                'identifier': obs['reference']['identifier'],
+                                'retained_sha256': obs['reference']['retained_sha256']
+                            }
+                            for obs in packet.get('observations', [])
+                        ],
+                        'financial_links_count': len(packet.get('financial_links', []))
+                    }
+                    computed_evidence_manifest_digest = digest(evidence_manifest)
+                    if evidence_manifest_sha256 != computed_evidence_manifest_digest:
+                        print('ERROR: evidence_manifest_sha256 mismatch: declared=' + evidence_manifest_sha256 + ' computed=' + computed_evidence_manifest_digest)
+                        exit(1)
+                    print(f'Evidence manifest digest verified: {evidence_manifest_sha256}')
+                    
+                    # 12. Verify verification level
+                    verification_level = brief_verification.get('verification_level')
+                    if not verification_level or verification_level != 'institutional':
+                        print('ERROR: brief_verification.json missing or invalid verification_level')
+                        exit(1)
+                    
+                    # 13. Verify published_by and known_by match
+                    receipt_published_by = brief_verification.get('published_by')
+                    receipt_known_by = brief_verification.get('known_by')
+                    if receipt_published_by != packet.get('published_by'):
+                        print('ERROR: published_by mismatch in receipt')
+                        exit(1)
+                    if receipt_known_by != packet.get('known_by'):
+                        print('ERROR: known_by mismatch in receipt')
+                        exit(1)
+                    print(f'Cutoff bindings verified: published_by={receipt_published_by}, known_by={receipt_known_by}')
+                    
+                    # 14. Verify receipt-to-packet bindings (brief_verification.json verified field)
                     if not brief_verification.get('verified'):
                         print('ERROR: brief_verification.json indicates brief verification failed')
                         exit(1)
                     print('Receipt-to-packet binding verified')
                     
-                    # 7. Verify receipt-to-brief bindings (brief matches canonical rendering)
+                    # 15. Verify receipt-to-brief bindings (brief matches canonical rendering)
                     from brief_verify import render_canonical_brief
                     canonical_brief = render_canonical_brief(packet)
                     if brief_text.strip() != canonical_brief.strip():
                         print('ERROR: Brief does not match canonical rendering (receipt-to-brief binding failed)')
                         exit(1)
                     print('Receipt-to-brief binding verified')
-                    
-                    # 8. Verify brief digest matches (if stored)
-                    brief_digest = digest(brief_text)
-                    if 'brief_sha256' in brief_verification:
-                        if brief_verification['brief_sha256'] != brief_digest:
-                            declared_brief_sha256 = brief_verification['brief_sha256']; print('ERROR: Brief digest mismatch: declared=' + declared_brief_sha256 + ' computed=' + brief_digest)
-                            exit(1)
-                        print(f'Brief digest verified: {brief_digest}')
                     
                     print('All institutional verification checks passed')
                 
