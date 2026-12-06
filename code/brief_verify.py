@@ -1233,8 +1233,13 @@ def render_canonical_brief(packet: dict) -> str:
             lines.append(f"Release {i+1} (Contract Notice): {release_id}")
             for award in od.get('awards', []):
                 aid = award.get('id', '')
+                amount = award.get('amount', 0)
+                currency = award.get('currency', '')
                 full_award_id = f"{ocid}-{aid}" if aid and not aid.startswith('ocds-') else aid
-                lines.append(f"  Award: {full_award_id} (no value in this release)")
+                if amount > 0:
+                    lines.append(f"  Award: {full_award_id} ({currency} {_format_amount_no_currency(amount)})")
+                else:
+                    lines.append(f"  Award: {full_award_id} (no value in this release)")
                 lines.append("    │")
             for contract in od['contracts']:
                 cid = contract.get('id', '')

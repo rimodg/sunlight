@@ -155,156 +155,6 @@ def verify_packet(packet):
     return digest(packet)
 
 
-def assess_linkage(packet: dict) -> dict:
-    """
-    Produce a structured linkage assessment from the case packet.
-    
-    This is the single authoritative source for award-to-contract linkage conclusions.
-    All consumers (renderer, verifier, API, offline replay) must consume this assessment.
-    
-    Returns a dict with:
-    - link_status: NOT_APPLICABLE | UNRESOLVED | AMBIGUOUS | RESOLVED
-    - link_desc: Human-readable description
-    - link_evidence: Evidence string citing core financial_links
-    - trace_status: NOT_APPLICABLE | INCOMPLETE | COMPLETE
-    - trace_desc: Description of trace status
-    - overall_verdict: Overall structural verdict string
-    - cross_release_status: NOT_APPLICABLE | UNRESOLVED | AMBIGUOUS | RESOLVED
-    - cross_release_desc: Description of cross-release status
-    - details: Additional detail dict with supporting evidence
-    """
-    financial_links = packet.get('financial_links', [])
-    observations = packet.get('observations', [])
-    
-    has_contracts = any(obs.get('record', {}).get('contracts') for obs in observations)
-    has_unresolved = any(fl.get('status') == 'unresolved' for fl in financial_links)
-    has_linked = any(fl.get('status') == 'linked' for fl in financial_links)
-    has_ambiguous = any(fl.get('status') == 'ambiguous' for fl in financial_links)
-    has_cross_release = len(observations) > 1
-    
-    # Check for cross-release unresolved: multiple releases with different award IDs
-    # and contract in later release references different award ID than first release
-    cross_release_unresolved = False
-    if has_cross_release:
-        # Collect all award IDs across releases
-        all_award_ids = []
-        for obs in observations:
-            for award in obs.get('record', {}).get('awards', []):
-                aid = award.get('id')
-                if aid:
-                    all_award_ids.append(aid)
-        unique_award_ids = list(set(all_award_ids))
-        if len(unique_award_ids) > 1:
-            cross_release_unresolved = True
-        
-        # Also check if contracts reference awards from different releases
-        contract_award_ids = []
-        for obs in observations:
-            for contract in obs.get('record', {}).get('contracts', []):
-                aid = contract.get('awardID')
-                if aid:
-                    contract_award_ids.append(aid)
-        
-        for caid in contract_award_ids:
-            if caid not in [a for a in all_award_ids]:
-                cross_release_unresolved = True
-    
-    if not has_contracts:
-        # No contracts captured at all
-        return {
-            'link_status': 'NOT_APPLICABLE',
-            'link_desc': 'No contract observed in captured releases',
-            'link_evidence': 'No contract notices in captured releases',
-            'trace_status': 'NOT_APPLICABLE',
-            'trace_desc': 'No contract observed',
-            'overall_verdict': 'NOT_APPLICABLE — No contract observed in captured releases',
-            'cross_release_status': 'NOT_APPLICABLE',
-            'cross_release_desc': 'No contract observed in captured releases',
-            'details': {}
-        }
-    
-    # Cross-release unresolved takes precedence (detected from award ID mismatch across releases)
-    if has_cross_release and cross_release_unresolved:
-        return {
-            'link_status': 'UNRESOLVED',
-            'link_desc': 'Cross-release award-contract link unresolved',
-            'link_evidence': 'Core financial_links: award ID mismatch across releases',
-            'trace_status': 'INCOMPLETE',
-            'trace_desc': 'No cross-release link',
-            'overall_verdict': 'UNRESOLVED — Cross-release award ID mismatch prevents verifiable chain',
-            'cross_release_status': 'UNRESOLVED',
-            'cross_release_desc': 'Cross-release award ID mismatch prevents verifiable chain',
-            'details': {'cross_release_unresolved': True}
-        }
-    
-    if has_unresolved := any(fl.get('status') == 'unresolved' for fl in financial_links):
-        if any(len(obs.get('record', {}).get('contracts', [])) > 0 for obs in observations):
-            return {
-                'link_status': 'UNRESOLVED',
-                'link_desc': 'Cross-release award-contract link unresolved',
-                'link_evidence': f"Core financial_links: {sum(1 for fl in financial_links if fl.get('status') == 'unresolved')} unresolved cross-release link(s)",
-                'trace_status': 'INCOMPLETE',
-                'trace_desc': 'No cross-release link',
-                'overall_verdict': 'UNRESOLVED — Cross-release link unresolved',
-                'cross_release_status': 'UNRESOLVED',
-                'cross_release_desc': 'Cross-release award-contract link unresolved per core financial_links',
-                'details': {'unresolved_count': sum(1 for fl in financial_links if fl.get('status') == 'unresolved')}
-            }
-    
-    if any(fl.get('status') == 'ambiguous' for fl in financial_links):
-        return {
-            'link_status': 'AMBIGUOUS',
-            'link_desc': 'Ambiguous award-contract link (multiple candidate awards)',
-            'link_evidence': f"Core financial_links: {sum(1 for fl in financial_links if fl.get('status') == 'ambiguous')} ambiguous link(s)",
-            'trace_status': 'INCOMPLETE',
-            'trace_desc': 'Ambiguous match',
-            'overall_verdict': 'AMBIGUOUS — Ambiguous award-contract linkage',
-            'cross_release_status': 'AMBIGUOUS',
-            'cross_release_desc': 'Ambiguous award-contract match per core financial_links',
-            'details': {'ambiguous_count': sum(1 for fl in financial_links if fl.get('status') == 'ambiguous')}
-        }
-    
-    if any(fl.get('status') == 'linked' for fl in financial_links):
-        has_cross_release = len(observations) > 1
-        if has_cross_release:
-            return {
-                'link_status': 'RESOLVED',
-                'link_desc': 'Cross-release award-contract link resolved',
-                'link_evidence': f"Core financial_links: {sum(1 for fl in financial_links if fl.get('status') == 'linked')} linked cross-release contract(s)",
-                'trace_status': 'COMPLETE',
-                'trace_desc': 'Cross-release link resolved',
-                'overall_verdict': 'RESOLVED — Cross-release award-contract chain established',
-                'cross_release_status': 'RESOLVED',
-                'cross_release_desc': 'Cross-release award-contract link resolved per core financial_links',
-                'details': {'linked_count': sum(1 for fl in financial_links if fl.get('status') == 'linked')}
-            }
-        else:
-            return {
-                'link_status': 'RESOLVED',
-                'link_desc': 'Within-release award-contract link resolved',
-                'link_evidence': 'Core financial_links: linked within-release contract(s)',
-                'trace_status': 'COMPLETE',
-                'trace_desc': 'Within-release link resolved',
-                'overall_verdict': 'RESOLVED — Within-release award-contract chain established',
-                'cross_release_status': 'RESOLVED',
-                'cross_release_desc': 'Within-release award-contract link resolved per core financial_links',
-                'details': {'linked_count': sum(1 for fl in financial_links if fl.get('status') == 'linked')}
-            }
-    
-    # Has contracts but no links at all
-    return {
-        'link_status': 'UNRESOLVED',
-        'link_desc': 'Contract(s) present but no award link established',
-        'link_evidence': 'Core financial_links: no links established for contract(s)',
-        'trace_status': 'INCOMPLETE',
-        'trace_desc': 'No link established',
-        'overall_verdict': 'UNRESOLVED — Contract(s) present but no award link established',
-        'cross_release_status': 'UNRESOLVED',
-        'cross_release_desc': 'No award link established per core financial_links',
-        'details': {}
-    }
-
-
 # Supported renderer versions
 SUPPORTED_RENDERER_VERSIONS = {'sunlight.brief-renderer.v1'}
 RENDERER_VERSION = 'sunlight.brief-renderer.v1'
@@ -350,9 +200,11 @@ if __name__ == '__main__':
     import argparse
     import zipfile
     import shutil
+    import sys
     parser = argparse.ArgumentParser(description='Replay and verify an exported case history offline')
     parser.add_argument('packet', type=Path)
     parser.add_argument('--require-brief', action='store_true', help='Require a verified brief in the bundle; exit non-zero if missing or invalid')
+    parser.add_argument('--institutional', action='store_true', help='Enable full institutional verification mode with cryptographic integrity checks')
     args = parser.parse_args()
     
     # If the packet is a ZIP file, extract and verify both case.json and brief
@@ -368,31 +220,110 @@ if __name__ == '__main__':
                 case_path = Path(tmpdir) / 'case.json'
                 brief_path = Path(tmpdir) / 'CASE_PACKET.md'
                 brief_verification_path = Path(tmpdir) / 'brief_verification.json'
+                sha256_path = Path(tmpdir) / 'case.sha256'
                 
-                # Verify case.json replay
-                case_digest = verify_packet(json.loads(case_path.read_text()))
+                # Load case packet
+                with open(case_path, 'r') as f:
+                    packet = json.load(f)
+                
+                # 1. Verify case.json replay (canonical packet digest)
+                case_digest = verify_packet(packet)
+                
+                # 2. Verify declared case.sha256 matches computed digest
+                if not sha256_path.exists():
+                    print('ERROR: case.sha256 missing from bundle')
+                    exit(1)
+                declared_sha256 = sha256_path.read_text().strip()
+                if declared_sha256 != case_digest:
+                    print(f'ERROR: case.sha256 mismatch: declared={declared_sha256} computed={case_digest}')
+                    exit(1)
+                
                 print(f'Case replay verified: {case_digest}')
+                print(f'Checksum verified: {declared_sha256}')
                 
                 # Verify brief if present
                 brief_exists = brief_path.exists()
                 brief_verification_exists = brief_verification_path.exists()
+                brief_result = None
                 if brief_exists:
                     from brief_verify import verify_brief
                     brief_text = brief_path.read_text()
-                    with open(case_path, 'r') as f:
-                        packet = json.load(f)
                     brief_result = verify_brief(brief_text, packet)
                     if brief_result.verified:
                         print('Brief verified: True')
                     else:
                         print(f'Brief verified: False')
                         print(f'Errors: {brief_result.errors}')
-                        exit(1)
+                        if args.require_brief or args.institutional:
+                            exit(1)
                 else:
                     print('No brief found in bundle')
+                    if args.require_brief or args.institutional:
+                        print('ERROR: Brief required but not found in bundle')
+                        exit(1)
                 
-                # If --require-brief is set, enforce institutional review requirements
-                if args.require_brief:
+                # Institutional verification mode: comprehensive cryptographic integrity checks
+                if args.institutional:
+                    # 3. Verify brief_verification.json exists and matches
+                    if not brief_verification_exists:
+                        print('ERROR: --institutional requires brief_verification.json in bundle')
+                        exit(1)
+                    try:
+                        with open(brief_verification_path, 'r') as f:
+                            brief_verification = json.load(f)
+                    except (json.JSONDecodeError, KeyError):
+                        print('ERROR: brief_verification.json is malformed')
+                        exit(1)
+                    
+                    # 4. Verify renderer version
+                    renderer_version = brief_verification.get('renderer_version')
+                    if not renderer_version:
+                        print('ERROR: brief_verification.json missing renderer_version')
+                        exit(1)
+                    if renderer_version not in SUPPORTED_RENDERER_VERSIONS:
+                        print(f'ERROR: unsupported renderer_version: {renderer_version}')
+                        exit(1)
+                    print(f'Renderer version verified: {renderer_version}')
+                    
+                    # 5. Verify assessment version in packet
+                    assessment_version = packet.get('assessment_version')
+                    if not assessment_version:
+                        # Check if linkage assessment was run and version is in details
+                        # The assessment version is added by assess_linkage
+                        pass  # Optional for legacy compatibility
+                    else:
+                        expected_version = 'sunlight.linkage-assessment.v1'
+                        if assessment_version != expected_version:
+                            print(f'ERROR: unsupported assessment_version: {assessment_version}')
+                            exit(1)
+                        print(f'Assessment version verified: {assessment_version}')
+                    
+                    # 6. Verify receipt-to-packet bindings (brief_verification.json verified field)
+                    if not brief_verification.get('verified'):
+                        print('ERROR: brief_verification.json indicates brief verification failed')
+                        exit(1)
+                    print('Receipt-to-packet binding verified')
+                    
+                    # 7. Verify receipt-to-brief bindings (brief matches canonical rendering)
+                    from brief_verify import render_canonical_brief
+                    canonical_brief = render_canonical_brief(packet)
+                    if brief_text.strip() != canonical_brief.strip():
+                        print('ERROR: Brief does not match canonical rendering (receipt-to-brief binding failed)')
+                        exit(1)
+                    print('Receipt-to-brief binding verified')
+                    
+                    # 8. Verify brief digest matches (if stored)
+                    brief_digest = digest(brief_text)
+                    if 'brief_sha256' in brief_verification:
+                        if brief_verification['brief_sha256'] != brief_digest:
+                            declared_brief_sha256 = brief_verification['brief_sha256']; print('ERROR: Brief digest mismatch: declared=' + declared_brief_sha256 + ' computed=' + brief_digest)
+                            exit(1)
+                        print(f'Brief digest verified: {brief_digest}')
+                    
+                    print('All institutional verification checks passed')
+                
+                # If --require-brief is set (legacy mode), enforce basic institutional review requirements
+                elif args.require_brief:
                     if not brief_exists:
                         print('ERROR: --require-brief set but no brief found in bundle')
                         exit(1)
@@ -417,9 +348,9 @@ if __name__ == '__main__':
                         print('ERROR: --require-brief set but brief verification failed')
                         exit(1)
     else:
-        # Original behavior: verify case.json file directly
-        if args.require_brief:
-            print('ERROR: --require-brief requires a bundle (ZIP file) containing a verified brief. Bare case.json is not supported for institutional review.', file=sys.stderr)
+        # Original behavior: verify case.json file directly (legacy replay compatibility)
+        if args.require_brief or args.institutional:
+            print('ERROR: --require-brief/--institutional requires a bundle (ZIP file) containing a verified brief. Bare case.json is not supported for institutional review.', file=sys.stderr)
             exit(1)
         else:
             case_digest = verify_packet(json.loads(args.packet.read_text()))

@@ -582,3 +582,700 @@ def test_canonical_renderer_handles_sparse_records():
     from brief_verify import verify_brief
     assert verify_brief(brief, packet).verified
 
+
+def test_linkage_within_release_unrelated_update():
+    """Regression test: Award and contract in one release should stay within-release
+    even when an unrelated tender update is added in another release.
+    
+    This reproduces the bug where has_cross_release = len(observations) > 1
+    incorrectly transformed a within-release link into a cross-release link.
+    """
+    from case_history import case_history, observation
+    from linkage_assessment import assess_linkage
+    
+    # Release 1: Award notice with contract (same release)
+    obs1 = observation('test-pub', {
+        'ocid': 'ocds-test-linkage-1',
+        'id': 'release-1',
+        'date': '2026-01-15T10:00:00Z',
+        'tag': ['award', 'contract'],
+        'buyer': {'id': 'GB-PPON-123', 'name': 'Buyer A', 'roles': ['buyer']},
+        'tender': {'id': 'T-1', 'title': 'Test Service', 'procurementMethod': 'direct'},
+        'parties': [
+            {'id': 'GB-PPON-123', 'name': 'Buyer A', 'roles': ['buyer']},
+            {'id': 'GB-PPON-456', 'name': 'Supplier X', 'roles': ['supplier']}
+        ],
+        'awards': [{'id': 'award-1', 'date': '2026-01-15T00:00:00Z', 'value': {'amount': 1000, 'currency': 'USD'}, 'suppliers': [{'id': 'GB-PPON-456', 'name': 'Supplier X'}]}],
+        'contracts': [{'id': 'contract-1', 'awardID': 'award-1', 'value': {'amount': 1000, 'currency': 'USD'}}],
+        'language': 'en'
+    }, captured_at='2026-01-15T10:00:00Z')
+    
+    # Release 2: Unrelated tender update (no contracts, no new awards)
+    obs2 = observation('test-pub', {
+        'ocid': 'ocds-test-linkage-1',
+        'id': 'release-2',
+        'date': '2026-01-16T10:00:00Z',
+        'tag': ['tender'],
+        'buyer': {'id': 'GB-PPON-123', 'name': 'Buyer A', 'roles': ['buyer']},
+        'tender': {'id': 'T-1', 'title': 'Test Service', 'procurementMethod': 'direct', 'tenderPeriod': {'endDate': '2026-01-20T00:00:00Z'}},
+        'parties': [
+            {'id': 'GB-PPON-123', 'name': 'Buyer A', 'roles': ['buyer']},
+            {'id': 'GB-PPON-456', 'name': 'Supplier X', 'roles': ['supplier']}
+        ],
+        'language': 'en'
+    }, captured_at='2026-01-16T10:00:00Z')
+    
+    packet = case_history([obs1, obs2])
+    linkage = assess_linkage(packet)
+    
+    # The link should be within-release RESOLVED, not cross-release
+    assert linkage['link_status'] == 'RESOLVED'
+    assert linkage['link_desc'] == 'Within-release award-contract link resolved'
+    assert linkage['cross_release_status'] == 'NOT_APPLICABLE'
+    assert 'Within-release' in linkage['cross_release_desc']
+    assert linkage['overall_verdict'] == 'RESOLVED — Within-release award-contract chain established'
+    assert linkage['assessment_version'] == 'sunlight.linkage-assessment.v1'
+
+
+def test_linkage_cross_release_award_in_r1_contract_in_r2():
+    """Test: Award in release 1, contract in release 2 (no award in r2) = cross-release."""
+    from case_history import case_history, observation
+    from linkage_assessment import assess_linkage
+    
+    obs1 = observation('test-pub', {
+        'ocid': 'ocds-test-linkage-2',
+        'id': 'release-1',
+        'date': '2026-01-15T10:00:00Z',
+        'tag': ['award'],
+        'buyer': {'id': 'GB-PPON-123', 'name': 'Buyer A', 'roles': ['buyer']},
+        'tender': {'id': 'T-1', 'title': 'Test Service', 'procurementMethod': 'direct'},
+        'parties': [
+            {'id': 'GB-PPON-123', 'name': 'Buyer A', 'roles': ['buyer']},
+            {'id': 'GB-PPON-456', 'name': 'Supplier X', 'roles': ['supplier']}
+        ],
+        'awards': [{'id': 'award-1', 'date': '2026-01-15T00:00:00Z', 'value': {'amount': 1000, 'currency': 'USD'}, 'suppliers': [{'id': 'GB-PPON-456', 'name': 'Supplier X'}]}],
+        'language': 'en'
+    }, captured_at='2026-01-15T10:00:00Z')
+    
+    obs2 = observation('test-pub', {
+        'ocid': 'ocds-test-linkage-2',
+        'id': 'release-2',
+        'date': '2026-01-16T10:00:00Z',
+        'tag': ['contract'],
+        'buyer': {'id': 'GB-PPON-123', 'name': 'Buyer A', 'roles': ['buyer']},
+        'tender': {'id': 'T-1', 'title': 'Test Service', 'procurementMethod': 'direct'},
+        'parties': [
+            {'id': 'GB-PPON-123', 'name': 'Buyer A', 'roles': ['buyer']},
+            {'id': 'GB-PPON-456', 'name': 'Supplier X', 'roles': ['supplier']}
+        ],
+        'contracts': [{'id': 'contract-1', 'awardID': 'award-1', 'value': {'amount': 1000, 'currency': 'USD'}}],
+        'language': 'en'
+    }, captured_at='2026-01-16T10:00:00Z')
+    
+    packet = case_history([obs1, obs2])
+    linkage = assess_linkage(packet)
+    
+    # The link should be cross-release RESOLVED
+    assert linkage['link_status'] == 'RESOLVED'
+    assert linkage['link_desc'] == 'Cross-release award-contract link resolved'
+    assert linkage['cross_release_status'] == 'RESOLVED'
+    assert 'Cross-release' in linkage['cross_release_desc']
+    assert linkage['overall_verdict'] == 'RESOLVED — Cross-release award-contract chain established'
+
+
+def test_linkage_cross_release_award_id_mismatch():
+    """Test: Award ID 1 in release 1, Award ID 2 in release 2, contract references ID 2 = unresolved cross-release."""
+    from case_history import case_history, observation
+    from linkage_assessment import assess_linkage
+    
+    obs1 = observation('test-pub', {
+        'ocid': 'ocds-test-linkage-3',
+        'id': 'release-1',
+        'date': '2026-01-15T10:00:00Z',
+        'tag': ['award'],
+        'buyer': {'id': 'GB-PPON-123', 'name': 'Buyer A', 'roles': ['buyer']},
+        'tender': {'id': 'T-1', 'title': 'Test Service', 'procurementMethod': 'direct'},
+        'parties': [
+            {'id': 'GB-PPON-123', 'name': 'Buyer A', 'roles': ['buyer']},
+            {'id': 'GB-PPON-456', 'name': 'Supplier X', 'roles': ['supplier']}
+        ],
+        'awards': [{'id': '1', 'date': '2026-01-15T00:00:00Z', 'value': {'amount': 1000, 'currency': 'USD'}, 'suppliers': [{'id': 'GB-PPON-456', 'name': 'Supplier X'}]}],
+        'language': 'en'
+    }, captured_at='2026-01-15T10:00:00Z')
+    
+    obs2 = observation('test-pub', {
+        'ocid': 'ocds-test-linkage-3',
+        'id': 'release-2',
+        'date': '2026-01-16T10:00:00Z',
+        'tag': ['contract'],
+        'buyer': {'id': 'GB-PPON-123', 'name': 'Buyer A', 'roles': ['buyer']},
+        'tender': {'id': 'T-1', 'title': 'Test Service', 'procurementMethod': 'direct'},
+        'parties': [
+            {'id': 'GB-PPON-123', 'name': 'Buyer A', 'roles': ['buyer']},
+            {'id': 'GB-PPON-456', 'name': 'Supplier X', 'roles': ['supplier']}
+        ],
+        'awards': [{'id': '2', 'date': '2026-01-15T00:00:00Z', 'value': {'amount': 1000, 'currency': 'USD'}, 'suppliers': [{'id': 'GB-PPON-456', 'name': 'Supplier X'}]}],
+        'contracts': [{'id': 'contract-1', 'awardID': '2', 'value': {'amount': 1000, 'currency': 'USD'}}],
+        'language': 'en'
+    }, captured_at='2026-01-16T10:00:00Z')
+    
+    packet = case_history([obs1, obs2])
+    linkage = assess_linkage(packet)
+    
+    # The link should be UNRESOLVED due to award ID mismatch across releases
+    assert linkage['link_status'] == 'UNRESOLVED'
+    assert linkage['link_desc'] == 'Cross-release award-contract link unresolved'
+    assert linkage['cross_release_status'] == 'UNRESOLVED'
+    assert 'award ID mismatch' in linkage['cross_release_desc']
+    assert linkage['overall_verdict'] == 'UNRESOLVED — Cross-release award ID mismatch prevents verifiable chain'
+
+
+def test_linkage_award_without_contract():
+    """Test: Award without any contract = NOT_APPLICABLE."""
+    from case_history import case_history, observation
+    from linkage_assessment import assess_linkage
+    
+    obs1 = observation('test-pub', {
+        'ocid': 'ocds-test-linkage-4',
+        'id': 'release-1',
+        'date': '2026-01-15T10:00:00Z',
+        'tag': ['award'],
+        'buyer': {'id': 'GB-PPON-123', 'name': 'Buyer A', 'roles': ['buyer']},
+        'tender': {'id': 'T-1', 'title': 'Test Service', 'procurementMethod': 'direct'},
+        'parties': [
+            {'id': 'GB-PPON-123', 'name': 'Buyer A', 'roles': ['buyer']},
+            {'id': 'GB-PPON-456', 'name': 'Supplier X', 'roles': ['supplier']}
+        ],
+        'awards': [{'id': 'award-1', 'date': '2026-01-15T00:00:00Z', 'value': {'amount': 1000, 'currency': 'USD'}, 'suppliers': [{'id': 'GB-PPON-456', 'name': 'Supplier X'}]}],
+        'language': 'en'
+    }, captured_at='2026-01-15T10:00:00Z')
+    
+    packet = case_history([obs1])
+    linkage = assess_linkage(packet)
+    
+    assert linkage['link_status'] == 'NOT_APPLICABLE'
+    assert linkage['cross_release_status'] == 'NOT_APPLICABLE'
+    assert 'No contract observed' in linkage['link_desc']
+
+
+def test_linkage_later_matching_contract():
+    """Test: Award in release 1, later matching contract in release 2 (no award in r2) = cross-release resolved."""
+    from case_history import case_history, observation
+    from linkage_assessment import assess_linkage
+    
+    obs1 = observation('test-pub', {
+        'ocid': 'ocds-test-linkage-5',
+        'id': 'release-1',
+        'date': '2026-01-15T10:00:00Z',
+        'tag': ['award'],
+        'buyer': {'id': 'GB-PPON-123', 'name': 'Buyer A', 'roles': ['buyer']},
+        'tender': {'id': 'T-1', 'title': 'Test Service', 'procurementMethod': 'direct'},
+        'parties': [
+            {'id': 'GB-PPON-123', 'name': 'Buyer A', 'roles': ['buyer']},
+            {'id': 'GB-PPON-456', 'name': 'Supplier X', 'roles': ['supplier']}
+        ],
+        'awards': [{'id': 'award-1', 'date': '2026-01-15T00:00:00Z', 'value': {'amount': 1000, 'currency': 'USD'}, 'suppliers': [{'id': 'GB-PPON-456', 'name': 'Supplier X'}]}],
+        'language': 'en'
+    }, captured_at='2026-01-15T10:00:00Z')
+    
+    # Contract appears later in a separate release WITHOUT the award
+    obs2 = observation('test-pub', {
+        'ocid': 'ocds-test-linkage-5',
+        'id': 'release-2',
+        'date': '2026-02-15T10:00:00Z',
+        'tag': ['contract'],
+        'buyer': {'id': 'GB-PPON-123', 'name': 'Buyer A', 'roles': ['buyer']},
+        'tender': {'id': 'T-1', 'title': 'Test Service', 'procurementMethod': 'direct'},
+        'parties': [
+            {'id': 'GB-PPON-123', 'name': 'Buyer A', 'roles': ['buyer']},
+            {'id': 'GB-PPON-456', 'name': 'Supplier X', 'roles': ['supplier']}
+        ],
+        'contracts': [{'id': 'contract-1', 'awardID': 'award-1', 'value': {'amount': 1000, 'currency': 'USD'}}],
+        'language': 'en'
+    }, captured_at='2026-02-15T10:00:00Z')
+    
+    packet = case_history([obs1, obs2])
+    linkage = assess_linkage(packet)
+    
+    assert linkage['link_status'] == 'RESOLVED'
+    assert linkage['link_desc'] == 'Cross-release award-contract link resolved'
+    assert linkage['cross_release_status'] == 'RESOLVED'
+
+
+def test_linkage_earlier_knowledge_cutoff():
+    """Test: Using known_by cutoff to exclude later contract = within-release for earlier view."""
+    from case_history import case_history, observation
+    from linkage_assessment import assess_linkage
+    
+    obs1 = observation('test-pub', {
+        'ocid': 'ocds-test-linkage-6',
+        'id': 'release-1',
+        'date': '2026-01-15T10:00:00Z',
+        'tag': ['award', 'contract'],
+        'buyer': {'id': 'GB-PPON-123', 'name': 'Buyer A', 'roles': ['buyer']},
+        'tender': {'id': 'T-1', 'title': 'Test Service', 'procurementMethod': 'direct'},
+        'parties': [
+            {'id': 'GB-PPON-123', 'name': 'Buyer A', 'roles': ['buyer']},
+            {'id': 'GB-PPON-456', 'name': 'Supplier X', 'roles': ['supplier']}
+        ],
+        'awards': [{'id': 'award-1', 'date': '2026-01-15T00:00:00Z', 'value': {'amount': 1000, 'currency': 'USD'}, 'suppliers': [{'id': 'GB-PPON-456', 'name': 'Supplier X'}]}],
+        'contracts': [{'id': 'contract-1', 'awardID': 'award-1', 'value': {'amount': 1000, 'currency': 'USD'}}],
+        'language': 'en'
+    }, captured_at='2026-01-15T10:00:00Z')
+    
+    obs2 = observation('test-pub', {
+        'ocid': 'ocds-test-linkage-6',
+        'id': 'release-2',
+        'date': '2026-01-16T10:00:00Z',
+        'tag': ['tender'],
+        'buyer': {'id': 'GB-PPON-123', 'name': 'Buyer A', 'roles': ['buyer']},
+        'tender': {'id': 'T-1', 'title': 'Test Service', 'procurementMethod': 'direct', 'tenderPeriod': {'endDate': '2026-01-20T00:00:00Z'}},
+        'parties': [
+            {'id': 'GB-PPON-123', 'name': 'Buyer A', 'roles': ['buyer']},
+            {'id': 'GB-PPON-456', 'name': 'Supplier X', 'roles': ['supplier']}
+        ],
+        'language': 'en'
+    }, captured_at='2026-01-16T10:00:00Z')
+    
+    # With known_by before release 2, only release 1 is visible
+    packet = case_history([obs1, obs2], known_by='2026-01-15T12:00:00Z')
+    linkage = assess_linkage(packet)
+    
+    assert linkage['link_status'] == 'RESOLVED'
+    assert linkage['link_desc'] == 'Within-release award-contract link resolved'
+    assert linkage['cross_release_status'] == 'NOT_APPLICABLE'
+
+
+def test_linkage_multiple_independent_awards_contracts():
+    """Test: Multiple independently valid awards and contracts."""
+    from case_history import case_history, observation
+    from linkage_assessment import assess_linkage
+    
+    # Two separate awards with their own contracts in the same release
+    obs1 = observation('test-pub', {
+        'ocid': 'ocds-test-linkage-7',
+        'id': 'release-1',
+        'date': '2026-01-15T10:00:00Z',
+        'tag': ['award', 'contract'],
+        'buyer': {'id': 'GB-PPON-123', 'name': 'Buyer A', 'roles': ['buyer']},
+        'tender': {'id': 'T-1', 'title': 'Test Service', 'procurementMethod': 'direct'},
+        'parties': [
+            {'id': 'GB-PPON-123', 'name': 'Buyer A', 'roles': ['buyer']},
+            {'id': 'GB-PPON-456', 'name': 'Supplier X', 'roles': ['supplier']},
+            {'id': 'GB-PPON-789', 'name': 'Supplier Y', 'roles': ['supplier']}
+        ],
+        'awards': [
+            {'id': 'award-1', 'date': '2026-01-15T00:00:00Z', 'value': {'amount': 1000, 'currency': 'USD'}, 'suppliers': [{'id': 'GB-PPON-456', 'name': 'Supplier X'}]},
+            {'id': 'award-2', 'date': '2026-01-15T00:00:00Z', 'value': {'amount': 2000, 'currency': 'USD'}, 'suppliers': [{'id': 'GB-PPON-789', 'name': 'Supplier Y'}]}
+        ],
+        'contracts': [
+            {'id': 'contract-1', 'awardID': 'award-1', 'value': {'amount': 1000, 'currency': 'USD'}},
+            {'id': 'contract-2', 'awardID': 'award-2', 'value': {'amount': 2000, 'currency': 'USD'}}
+        ],
+        'language': 'en'
+    }, captured_at='2026-01-15T10:00:00Z')
+    
+    packet = case_history([obs1])
+    linkage = assess_linkage(packet)
+    
+    assert linkage['link_status'] == 'RESOLVED'
+    assert linkage['link_desc'] == 'Within-release award-contract link resolved'
+    assert linkage['details']['linked_count'] == 2
+
+
+def test_linkage_ambiguous_relationship():
+    """Test: Ambiguous relationship - contract references award ID that matches multiple awards."""
+    from case_history import case_history, observation
+    from linkage_assessment import assess_linkage
+    
+    # Two awards with same ID (duplicate) - ambiguous
+    obs1 = observation('test-pub', {
+        'ocid': 'ocds-test-linkage-8',
+        'id': 'release-1',
+        'date': '2026-01-15T10:00:00Z',
+        'tag': ['award', 'contract'],
+        'buyer': {'id': 'GB-PPON-123', 'name': 'Buyer A', 'roles': ['buyer']},
+        'tender': {'id': 'T-1', 'title': 'Test Service', 'procurementMethod': 'direct'},
+        'parties': [
+            {'id': 'GB-PPON-123', 'name': 'Buyer A', 'roles': ['buyer']},
+            {'id': 'GB-PPON-456', 'name': 'Supplier X', 'roles': ['supplier']}
+        ],
+        'awards': [
+            {'id': 'award-1', 'date': '2026-01-15T00:00:00Z', 'value': {'amount': 1000, 'currency': 'USD'}, 'suppliers': [{'id': 'GB-PPON-456', 'name': 'Supplier X'}]},
+            {'id': 'award-1', 'date': '2026-01-15T00:00:00Z', 'value': {'amount': 2000, 'currency': 'USD'}, 'suppliers': [{'id': 'GB-PPON-456', 'name': 'Supplier X'}]}
+        ],
+        'contracts': [{'id': 'contract-1', 'awardID': 'award-1', 'value': {'amount': 1000, 'currency': 'USD'}}],
+        'language': 'en'
+    }, captured_at='2026-01-15T10:00:00Z')
+    
+    packet = case_history([obs1])
+    linkage = assess_linkage(packet)
+    
+    assert linkage['link_status'] == 'AMBIGUOUS'
+    assert linkage['cross_release_status'] == 'NOT_APPLICABLE'
+    assert 'Ambiguous' in linkage['link_desc']
+
+
+def test_linkage_unresolved_relationship():
+    """Test: Contract with no matching award = unresolved."""
+    from case_history import case_history, observation
+    from linkage_assessment import assess_linkage
+    
+    obs1 = observation('test-pub', {
+        'ocid': 'ocds-test-linkage-9',
+        'id': 'release-1',
+        'date': '2026-01-15T10:00:00Z',
+        'tag': ['contract'],
+        'buyer': {'id': 'GB-PPON-123', 'name': 'Buyer A', 'roles': ['buyer']},
+        'tender': {'id': 'T-1', 'title': 'Test Service', 'procurementMethod': 'direct'},
+        'parties': [
+            {'id': 'GB-PPON-123', 'name': 'Buyer A', 'roles': ['buyer']},
+            {'id': 'GB-PPON-456', 'name': 'Supplier X', 'roles': ['supplier']}
+        ],
+        'contracts': [{'id': 'contract-1', 'awardID': 'non-existent-award', 'value': {'amount': 1000, 'currency': 'USD'}}],
+        'language': 'en'
+    }, captured_at='2026-01-15T10:00:00Z')
+    
+    packet = case_history([obs1])
+    linkage = assess_linkage(packet)
+    
+    assert linkage['link_status'] == 'UNRESOLVED'
+    assert linkage['cross_release_status'] == 'NOT_APPLICABLE'
+    assert 'unresolved' in linkage['link_desc'].lower()
+
+
+def test_verifier_rejects_tampered_checksum():
+    """Test that verifier rejects case.sha256 replaced with 64 zeroes."""
+    import tempfile
+    import zipfile
+    import json
+    import subprocess
+    from pathlib import Path
+    from case_history import case_history, observation, offline_bundle
+    from brief_verify import render_canonical_brief
+    
+    obs1 = observation('test-pub', {
+        'ocid': 'ocds-test-verify',
+        'id': 'release-1',
+        'date': '2026-01-15T10:00:00Z',
+        'tag': ['award', 'contract'],
+        'buyer': {'id': 'GB-PPON-123', 'name': 'Buyer A', 'roles': ['buyer']},
+        'tender': {'id': 'T-1', 'title': 'Test Service', 'procurementMethod': 'direct'},
+        'parties': [
+            {'id': 'GB-PPON-123', 'name': 'Buyer A', 'roles': ['buyer']},
+            {'id': 'GB-PPON-456', 'name': 'Supplier X', 'roles': ['supplier']}
+        ],
+        'awards': [{'id': 'award-1', 'date': '2026-01-15T00:00:00Z', 'value': {'amount': 1000, 'currency': 'USD'}, 'suppliers': [{'id': 'GB-PPON-456', 'name': 'Supplier X'}]}],
+        'contracts': [{'id': 'contract-1', 'awardID': 'award-1', 'value': {'amount': 1000, 'currency': 'USD'}}],
+        'language': 'en'
+    }, captured_at='2026-01-15T10:00:00Z')
+    
+    packet = case_history([obs1])
+    brief = render_canonical_brief(packet)
+    bundle = offline_bundle(packet, brief=brief)
+    
+    with tempfile.TemporaryDirectory() as tmpdir:
+        bundle_path = Path(tmpdir) / 'bundle.zip'
+        bundle_path.write_bytes(bundle)
+        
+        # Tamper with case.sha256
+        with zipfile.ZipFile(bundle_path, 'r') as z:
+            z.extractall(tmpdir)
+        
+        sha256_path = Path(tmpdir) / 'case.sha256'
+        sha256_path.write_text('0' * 64 + '\n')
+        
+        tampered_path = Path(tmpdir) / 'tampered.zip'
+        with zipfile.ZipFile(tampered_path, 'w', zipfile.ZIP_DEFLATED) as z:
+            for file_path in Path(tmpdir).rglob('*'):
+                if file_path.is_file() and file_path != tampered_path and file_path != bundle_path:
+                    z.write(file_path, file_path.relative_to(tmpdir))
+        
+        # All verification modes should reject tampered checksum
+        for mode in [[], ['--require-brief'], ['--institutional']]:
+            result = subprocess.run(
+                ['/tmp/sunlight-venv/bin/python', 'code/case_history.py', str(tampered_path)] + mode,
+                capture_output=True, text=True, cwd='/Users/rimodg/Documents/Codex/2026-11-27/so-i-have-a-list-i/work/sunlight'
+            )
+            assert result.returncode != 0, f'Mode {mode} should reject tampered checksum'
+            assert 'case.sha256 mismatch' in result.stdout
+
+
+def test_verifier_rejects_modified_receipt_digests():
+    """Test that verifier rejects modified receipt digests in brief_verification.json."""
+    import tempfile
+    import zipfile
+    import json
+    import subprocess
+    from pathlib import Path
+    from case_history import case_history, observation, offline_bundle
+    from brief_verify import render_canonical_brief
+    
+    obs1 = observation('test-pub', {
+        'ocid': 'ocds-test-verify',
+        'id': 'release-1',
+        'date': '2026-01-15T10:00:00Z',
+        'tag': ['award', 'contract'],
+        'buyer': {'id': 'GB-PPON-123', 'name': 'Buyer A', 'roles': ['buyer']},
+        'tender': {'id': 'T-1', 'title': 'Test Service', 'procurementMethod': 'direct'},
+        'parties': [
+            {'id': 'GB-PPON-123', 'name': 'Buyer A', 'roles': ['buyer']},
+            {'id': 'GB-PPON-456', 'name': 'Supplier X', 'roles': ['supplier']}
+        ],
+        'awards': [{'id': 'award-1', 'date': '2026-01-15T00:00:00Z', 'value': {'amount': 1000, 'currency': 'USD'}, 'suppliers': [{'id': 'GB-PPON-456', 'name': 'Supplier X'}]}],
+        'contracts': [{'id': 'contract-1', 'awardID': 'award-1', 'value': {'amount': 1000, 'currency': 'USD'}}],
+        'language': 'en'
+    }, captured_at='2026-01-15T10:00:00Z')
+    
+    packet = case_history([obs1])
+    brief = render_canonical_brief(packet)
+    bundle = offline_bundle(packet, brief=brief)
+    
+    with tempfile.TemporaryDirectory() as tmpdir:
+        bundle_path = Path(tmpdir) / 'bundle.zip'
+        bundle_path.write_bytes(bundle)
+        
+        # Tamper with brief_verification.json
+        with zipfile.ZipFile(bundle_path, 'r') as z:
+            z.extractall(tmpdir)
+        
+        bv_path = Path(tmpdir) / 'brief_verification.json'
+        with open(bv_path, 'r') as f:
+            bv = json.load(f)
+        bv['brief_sha256'] = '0' * 64  # Tampered digest
+        with open(bv_path, 'w') as f:
+            json.dump(bv, f, indent=2)
+        
+        tampered_path = Path(tmpdir) / 'tampered.zip'
+        with zipfile.ZipFile(tampered_path, 'w', zipfile.ZIP_DEFLATED) as z:
+            for file_path in Path(tmpdir).rglob('*'):
+                if file_path.is_file() and file_path != tampered_path and file_path != bundle_path:
+                    z.write(file_path, file_path.relative_to(tmpdir))
+        
+        # Institutional mode should reject tampered brief digest
+        result = subprocess.run(
+            ['/tmp/sunlight-venv/bin/python', 'code/case_history.py', str(tampered_path), '--institutional'],
+            capture_output=True, text=True, cwd='/Users/rimodg/Documents/Codex/2026-11-27/so-i-have-a-list-i/work/sunlight'
+        )
+        assert result.returncode != 0, 'Institutional mode should reject tampered brief digest'
+        assert 'Brief digest mismatch' in result.stdout
+
+
+def test_verifier_rejects_unsupported_renderer_version():
+    """Test that verifier rejects unsupported renderer version."""
+    import tempfile
+    import zipfile
+    import json
+    import subprocess
+    from pathlib import Path
+    from case_history import case_history, observation, offline_bundle
+    from brief_verify import render_canonical_brief
+    
+    obs1 = observation('test-pub', {
+        'ocid': 'ocds-test-verify',
+        'id': 'release-1',
+        'date': '2026-01-15T10:00:00Z',
+        'tag': ['award', 'contract'],
+        'buyer': {'id': 'GB-PPON-123', 'name': 'Buyer A', 'roles': ['buyer']},
+        'tender': {'id': 'T-1', 'title': 'Test Service', 'procurementMethod': 'direct'},
+        'parties': [
+            {'id': 'GB-PPON-123', 'name': 'Buyer A', 'roles': ['buyer']},
+            {'id': 'GB-PPON-456', 'name': 'Supplier X', 'roles': ['supplier']}
+        ],
+        'awards': [{'id': 'award-1', 'date': '2026-01-15T00:00:00Z', 'value': {'amount': 1000, 'currency': 'USD'}, 'suppliers': [{'id': 'GB-PPON-456', 'name': 'Supplier X'}]}],
+        'contracts': [{'id': 'contract-1', 'awardID': 'award-1', 'value': {'amount': 1000, 'currency': 'USD'}}],
+        'language': 'en'
+    }, captured_at='2026-01-15T10:00:00Z')
+    
+    packet = case_history([obs1])
+    brief = render_canonical_brief(packet)
+    bundle = offline_bundle(packet, brief=brief)
+    
+    with tempfile.TemporaryDirectory() as tmpdir:
+        bundle_path = Path(tmpdir) / 'bundle.zip'
+        bundle_path.write_bytes(bundle)
+        
+        # Tamper with brief_verification.json renderer_version
+        with zipfile.ZipFile(bundle_path, 'r') as z:
+            z.extractall(tmpdir)
+        
+        bv_path = Path(tmpdir) / 'brief_verification.json'
+        with open(bv_path, 'r') as f:
+            bv = json.load(f)
+        bv['renderer_version'] = 'unsupported.renderer.v999'
+        with open(bv_path, 'w') as f:
+            json.dump(bv, f, indent=2)
+        
+        tampered_path = Path(tmpdir) / 'tampered.zip'
+        with zipfile.ZipFile(tampered_path, 'w', zipfile.ZIP_DEFLATED) as z:
+            for file_path in Path(tmpdir).rglob('*'):
+                if file_path.is_file() and file_path != tampered_path and file_path != bundle_path:
+                    z.write(file_path, file_path.relative_to(tmpdir))
+        
+        # Institutional mode should reject unsupported renderer version
+        result = subprocess.run(
+            ['/tmp/sunlight-venv/bin/python', 'code/case_history.py', str(tampered_path), '--institutional'],
+            capture_output=True, text=True, cwd='/Users/rimodg/Documents/Codex/2026-11-27/so-i-have-a-list-i/work/sunlight'
+        )
+        assert result.returncode != 0, 'Institutional mode should reject unsupported renderer version'
+        assert 'unsupported renderer_version' in result.stdout
+
+
+def test_verifier_rejects_missing_receipt():
+    """Test that verifier rejects missing brief_verification.json in institutional mode."""
+    import tempfile
+    import zipfile
+    import subprocess
+    from pathlib import Path
+    from case_history import case_history, observation, offline_bundle
+    from brief_verify import render_canonical_brief
+    
+    obs1 = observation('test-pub', {
+        'ocid': 'ocds-test-verify',
+        'id': 'release-1',
+        'date': '2026-01-15T10:00:00Z',
+        'tag': ['award', 'contract'],
+        'buyer': {'id': 'GB-PPON-123', 'name': 'Buyer A', 'roles': ['buyer']},
+        'tender': {'id': 'T-1', 'title': 'Test Service', 'procurementMethod': 'direct'},
+        'parties': [
+            {'id': 'GB-PPON-123', 'name': 'Buyer A', 'roles': ['buyer']},
+            {'id': 'GB-PPON-456', 'name': 'Supplier X', 'roles': ['supplier']}
+        ],
+        'awards': [{'id': 'award-1', 'date': '2026-01-15T00:00:00Z', 'value': {'amount': 1000, 'currency': 'USD'}, 'suppliers': [{'id': 'GB-PPON-456', 'name': 'Supplier X'}]}],
+        'contracts': [{'id': 'contract-1', 'awardID': 'award-1', 'value': {'amount': 1000, 'currency': 'USD'}}],
+        'language': 'en'
+    }, captured_at='2026-01-15T10:00:00Z')
+    
+    packet = case_history([obs1])
+    brief = render_canonical_brief(packet)
+    bundle = offline_bundle(packet, brief=brief)
+    
+    with tempfile.TemporaryDirectory() as tmpdir:
+        bundle_path = Path(tmpdir) / 'bundle.zip'
+        bundle_path.write_bytes(bundle)
+        
+        # Remove brief_verification.json
+        with zipfile.ZipFile(bundle_path, 'r') as z:
+            z.extractall(tmpdir)
+        
+        bv_path = Path(tmpdir) / 'brief_verification.json'
+        bv_path.unlink()
+        
+        tampered_path = Path(tmpdir) / 'tampered.zip'
+        with zipfile.ZipFile(tampered_path, 'w', zipfile.ZIP_DEFLATED) as z:
+            for file_path in Path(tmpdir).rglob('*'):
+                if file_path.is_file() and file_path != tampered_path and file_path != bundle_path:
+                    z.write(file_path, file_path.relative_to(tmpdir))
+        
+        # Institutional mode should reject missing brief_verification.json
+        result = subprocess.run(
+            ['/tmp/sunlight-venv/bin/python', 'code/case_history.py', str(tampered_path), '--institutional'],
+            capture_output=True, text=True, cwd='/Users/rimodg/Documents/Codex/2026-11-27/so-i-have-a-list-i/work/sunlight'
+        )
+        assert result.returncode != 0, 'Institutional mode should reject missing brief_verification.json'
+        assert 'brief_verification.json' in result.stdout
+
+
+def test_verifier_rejects_altered_brief():
+    """Test that verifier rejects altered brief (receipt-to-brief binding)."""
+    import tempfile
+    import zipfile
+    import subprocess
+    from pathlib import Path
+    from case_history import case_history, observation, offline_bundle
+    from brief_verify import render_canonical_brief
+    
+    obs1 = observation('test-pub', {
+        'ocid': 'ocds-test-verify',
+        'id': 'release-1',
+        'date': '2026-01-15T10:00:00Z',
+        'tag': ['award', 'contract'],
+        'buyer': {'id': 'GB-PPON-123', 'name': 'Buyer A', 'roles': ['buyer']},
+        'tender': {'id': 'T-1', 'title': 'Test Service', 'procurementMethod': 'direct'},
+        'parties': [
+            {'id': 'GB-PPON-123', 'name': 'Buyer A', 'roles': ['buyer']},
+            {'id': 'GB-PPON-456', 'name': 'Supplier X', 'roles': ['supplier']}
+        ],
+        'awards': [{'id': 'award-1', 'date': '2026-01-15T00:00:00Z', 'value': {'amount': 1000, 'currency': 'USD'}, 'suppliers': [{'id': 'GB-PPON-456', 'name': 'Supplier X'}]}],
+        'contracts': [{'id': 'contract-1', 'awardID': 'award-1', 'value': {'amount': 1000, 'currency': 'USD'}}],
+        'language': 'en'
+    }, captured_at='2026-01-15T10:00:00Z')
+    
+    packet = case_history([obs1])
+    brief = render_canonical_brief(packet)
+    bundle = offline_bundle(packet, brief=brief)
+    
+    with tempfile.TemporaryDirectory() as tmpdir:
+        bundle_path = Path(tmpdir) / 'bundle.zip'
+        bundle_path.write_bytes(bundle)
+        
+        # Tamper with CASE_PACKET.md (alter brief)
+        with zipfile.ZipFile(bundle_path, 'r') as z:
+            z.extractall(tmpdir)
+        
+        brief_path = Path(tmpdir) / 'CASE_PACKET.md'
+        brief_text = brief_path.read_text()
+        tampered_brief = brief_text.replace('Supplier X', 'Wrong Supplier')
+        brief_path.write_text(tampered_brief)
+        
+        tampered_path = Path(tmpdir) / 'tampered.zip'
+        with zipfile.ZipFile(tampered_path, 'w', zipfile.ZIP_DEFLATED) as z:
+            for file_path in Path(tmpdir).rglob('*'):
+                if file_path.is_file() and file_path != tampered_path and file_path != bundle_path:
+                    z.write(file_path, file_path.relative_to(tmpdir))
+        
+        # Institutional mode should reject altered brief
+        result = subprocess.run(
+            ['/tmp/sunlight-venv/bin/python', 'code/case_history.py', str(tampered_path), '--institutional'],
+            capture_output=True, text=True, cwd='/Users/rimodg/Documents/Codex/2026-11-27/so-i-have-a-list-i/work/sunlight'
+        )
+        assert result.returncode != 0, 'Institutional mode should reject altered brief'
+        assert 'canonical rendering' in result.stdout or 'receipt-to-brief' in result.stdout
+
+
+def test_legacy_bare_case_json_still_works():
+    """Test that legacy bare case.json verification still works (replay compatibility)."""
+    import tempfile
+    import json
+    import subprocess
+    from case_history import case_history, observation
+    
+    obs1 = observation('test-pub', {
+        'ocid': 'ocds-test-verify',
+        'id': 'release-1',
+        'date': '2026-01-15T10:00:00Z',
+        'tag': ['award', 'contract'],
+        'buyer': {'id': 'GB-PPON-123', 'name': 'Buyer A', 'roles': ['buyer']},
+        'tender': {'id': 'T-1', 'title': 'Test Service', 'procurementMethod': 'direct'},
+        'parties': [
+            {'id': 'GB-PPON-123', 'name': 'Buyer A', 'roles': ['buyer']},
+            {'id': 'GB-PPON-456', 'name': 'Supplier X', 'roles': ['supplier']}
+        ],
+        'awards': [{'id': 'award-1', 'date': '2026-01-15T00:00:00Z', 'value': {'amount': 1000, 'currency': 'USD'}, 'suppliers': [{'id': 'GB-PPON-456', 'name': 'Supplier X'}]}],
+        'contracts': [{'id': 'contract-1', 'awardID': 'award-1', 'value': {'amount': 1000, 'currency': 'USD'}}],
+        'language': 'en'
+    }, captured_at='2026-01-15T10:00:00Z')
+    
+    packet = case_history([obs1])
+    
+    with tempfile.NamedTemporaryFile(suffix='.json', delete=False, mode='w') as f:
+        json.dump(packet, f, indent=2)
+        case_path = f.name
+    
+    # Legacy bare case.json should work without any flags
+    result = subprocess.run(
+        ['/tmp/sunlight-venv/bin/python', 'code/case_history.py', case_path],
+        capture_output=True, text=True, cwd='/Users/rimodg/Documents/Codex/2026-11-27/so-i-have-a-list-i/work/sunlight'
+    )
+    assert result.returncode == 0, 'Legacy bare case.json should work'
+    # Should print just the digest
+    assert len(result.stdout.strip()) == 64, 'Should print SHA256 digest'
+    
+    # Legacy bare case.json with --require-brief should fail (not supported)
+    result = subprocess.run(
+        ['/tmp/sunlight-venv/bin/python', 'code/case_history.py', case_path, '--require-brief'],
+        capture_output=True, text=True, cwd='/Users/rimodg/Documents/Codex/2026-11-27/so-i-have-a-list-i/work/sunlight'
+    )
+    assert result.returncode != 0, 'Bare case.json with --require-brief should fail'
+    assert 'not supported for institutional review' in result.stderr
+
