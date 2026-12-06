@@ -85,13 +85,11 @@ def case_history(observations, *, published_by=None, known_by=None, reviews=()):
         if contract_status == 'cancelled':
             return 'cancelled'
         # Cancelled awards are not valid active endpoints
-        # Check if any of the matching awards are cancelled
-        for match in matches:
-            match_evidence = match.get('evidence')
-            if match_evidence and aid:
-                award_status = award_status_by_id.get((match_evidence, aid))
-                if award_status == 'cancelled':
-                    return 'cancelled'
+        # Check if the award from the SAME release (evidence_key) is cancelled
+        if aid:
+            award_status = award_status_by_id.get((evidence_key, aid))
+            if award_status == 'cancelled':
+                return 'cancelled'
         if ambiguous or len(candidates) > 1:
             return 'ambiguous'
         elif matches:
