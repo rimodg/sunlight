@@ -124,6 +124,9 @@ class Journal:
                    "projection": projection, "projection_sha256": digest(projection),
                    "adapter_version": projection["adapter_version"], "policy_hash": policy_hash,
                    "captured_at": utc(at)}
+        from evidence_reference import evidence_reference
+        payload["evidence_reference"] = evidence_reference(source, url, "organizational_projection",
+            payload["projection_sha256"], original_sha256=source_sha256, captured_at=utc(at))
         cid = digest({"kind": "capture", "at": utc(at), "payload": payload})
         entries = [("capture", at, payload)]
         if observations is not None:

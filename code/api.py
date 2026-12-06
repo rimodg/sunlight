@@ -455,6 +455,7 @@ class AnalyzeResponse(BaseModel):
             "band cutoff is crossed."
         ),
     )
+    financial_trace: Optional[Dict[str, Any]] = Field(None, description="Award, contract and transaction evidence in the canonical input release.")
     ingestion_quality: Optional[Dict[str, Any]] = Field(
         None, description="Presence of normalized engine-consumed fields; defaults can count as present. Not source authenticity or a risk score."
     )
@@ -771,6 +772,49 @@ async def root():
     }
 
 
+class CaseHistoryRequest(BaseModel):
+    reviews: List[Dict[str, Any]] = Field(default_factory=list, max_length=1000)
+    source: str = Field(min_length=1)
+    observations: List[Dict[str, Any]] = Field(min_length=1, max_length=1000)
+    published_by: Optional[str] = None
+    known_by: Optional[str] = None
+    brief: Optional[str] = Field(default=None, description="Optional human-readable brief to verify against evidence")
+
+
+@app.post("/cases/history")
+def replay_case_history(request: CaseHistoryRequest, download: bool = False):
+    """Build an offline-replayable history from supplied, source-scoped releases.
+    
+    The returned packet is verified for replay consistency before return.
+    A packet that cannot be replayed identically is rejected.
+    If a brief is provided, it is verified against the evidence before return.
+    """
+    from case_history import case_history, observation, offline_bundle, verify_packet
+    from brief_verify import verify_brief
+    try:
+        evidence = [observation(request.source, row["record"], row.get("captured_at"))
+                    for row in request.observations]
+        packet = case_history(evidence, published_by=request.published_by, known_by=request.known_by,
+                              reviews=request.reviews)
+        
+        # Verify the packet can be replayed identically (regression test for fabricated cases)
+        verify_packet(packet)
+        
+        # Verify brief against evidence if provided
+        if request.brief is not None:
+            brief_result = verify_brief(request.brief, packet)
+            if not brief_result.verified:
+                raise HTTPException(422, f"Brief verification failed: {brief_result.errors}")
+        
+        if download:
+            from fastapi.responses import Response
+            return Response(offline_bundle(packet, brief=request.brief), media_type="application/zip",
+                            headers={"Content-Disposition": 'attachment; filename="sunlight-case.zip"'})
+        return packet
+    except (AttributeError, KeyError, TypeError, ValueError) as exc:
+        raise HTTPException(422, "Invalid case history input") from exc
+
+
 @app.post("/analyze", response_model=AnalyzeResponse)
 async def analyze_contract(request: AnalyzeRequest):
     """
@@ -861,6 +905,7 @@ async def analyze_contract(request: AnalyzeRequest):
             recommended = risk_score >= DEFAULT_STATISTICAL_THRESHOLD
 
         response = AnalyzeResponse(
+            financial_trace=dossier.financial_trace,
             ingestion_quality=quality,
             ocid=dossier.ocid,
             stage=dossier.stage.value,
@@ -993,6 +1038,7 @@ async def batch_analyze(request: BatchAnalyzeRequest):
             # Add result with placeholder recommended_for_investigation=False
             # (will update in second pass after capacity threshold computation)
             results.append(AnalyzeResponse(
+                financial_trace=dossier.financial_trace,
                 ingestion_quality=quality,
                 ocid=dossier.ocid,
                 stage=dossier.stage.value,

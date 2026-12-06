@@ -1,4 +1,4 @@
 {
-  "schema": "sunlight.watch-source-policy.v1",
+  "schema": "sunlight.watch-source-policy.v2",
   "sources": []
 }

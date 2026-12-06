@@ -72,7 +72,9 @@ def snapshot(journal, as_of, *, reader=None):
         if reproduced != p["records"] or next_url != p["next"]:
             raise ValueError("adapter_replay_mismatch")
         for row in p["records"]:
-            records.append({**row, "captured_at": event["at"],
+            source_policy = p["source_policy"]
+            legacy = "uk_central_government" if source_policy["adapter"] in {"contracts_finder", "central_platform"} else None
+            records.append({**row, "profile": source_policy.get("profile", legacy), "captured_at": event["at"],
                             "evidence": {"capture": p["capture"], "sha256": capture["sha256"],
                                          "projection_sha256": capture["projection_sha256"],
                                          "url": capture["url"], "locator": row["locator"]}})

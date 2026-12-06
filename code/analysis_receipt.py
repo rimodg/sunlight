@@ -50,7 +50,10 @@ def build_receipt(request, result, profile, global_parameters, manifest=None, su
             dependencies[name] = version(name)
         except PackageNotFoundError:
             dependencies[name] = "not installed"
+    from evidence_reference import evidence_reference
     return {
+        "evidence_reference": evidence_reference("api-submission", request.get("contract", {}).get("ocid"),
+            "normalized_request", content_digest(request)),
         "schema_version": "sunlight.analysis-receipt.v1",
         "canonicalization": "UTF-8 JSON; sorted keys; compact separators; ensure_ascii=false; no NaN",
         "input_sha256": content_digest(request),

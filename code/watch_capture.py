@@ -36,7 +36,7 @@ def checked_url(url, base=None):
 
 
 def policy(value):
-    if not isinstance(value, dict) or value.get("schema") != "sunlight.watch-source-policy.v1" or not isinstance(value.get("sources"), list):
+    if not isinstance(value, dict) or value.get("schema") not in {"sunlight.watch-source-policy.v1", "sunlight.watch-source-policy.v2"} or not isinstance(value.get("sources"), list):
         raise ValueError("source_policy_schema")
     seen = set()
     for s in value["sources"]:
@@ -51,6 +51,12 @@ def policy(value):
             raise ValueError("organisation_scope_review_required")
         if not isinstance(s.get("interval_seconds"), int) or not 60 <= s["interval_seconds"] <= 31536000:
             raise ValueError("invalid_source_interval")
+        if value["schema"].endswith(".v2") and s["adapter"] != "iati_dportal" and "profile" not in s:
+            raise ValueError("explicit_profile_or_null_required")
+        if s.get("profile") is not None:
+            from jurisdiction_profile import PROFILES
+            if not isinstance(s["profile"], str) or s["profile"] not in PROFILES:
+                raise ValueError("unknown_jurisdiction_profile")
         checked_url(s["url"])
         if s["adapter"] == "contracts_finder":
             from urllib.parse import parse_qs
@@ -178,12 +184,7 @@ def records_from_projection(source, projection):
     for item in projection["records"]:
         i, row = item["index"], item["record"]
         parties = []
-        if source["adapter"] == "central_platform":
-            record = {"key": row["ocid"], "release_id": row["id"], "category": "procurement",
-                      "published_at": utc(row["date"]) if row.get("date") else None,
-                      "parties": [], "locator": f"/releases/{i}",
-                      "record": {**row, "_watch_projection": projection["adapter_version"]}}
-        elif source["adapter"] == "contracts_finder":
+        if source["adapter"] in {"central_platform", "contracts_finder"}:
             def projected_party(p, loc):
                 ids = ([{**p["identifier"], "_locator": loc + "/identifier"}]
                        if isinstance(p.get("identifier"), dict) else [])

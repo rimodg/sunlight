@@ -43,6 +43,37 @@ def latest(journal):
     return events[-1] if events else None
 
 
+@router.get("/cases/history")
+def watch_case_history(source: str, ocid: str, published_by: str | None = None, known_by: str | None = None):
+    from case_history import case_history, observation, verify_packet
+    from watch_journal import utc
+    try:
+        for limit in (published_by, known_by):
+            if limit is not None:
+                utc(limit)
+    except ValueError as exc:
+        raise HTTPException(422, "Invalid cutoff timestamp") from exc
+    with opened() as journal:
+        evidence = []
+        for event in journal.events(as_of=known_by, kind="observations"):
+            payload = event["payload"]
+            if payload["source_policy"]["id"] != source:
+                continue
+            capture = journal.capture(payload["capture"])
+            for row in payload["records"]:
+                if row["category"] == "procurement" and row["key"] == ocid:
+                    evidence.append(observation(source, row["record"], event["at"],
+                        retention="organizational_projection", original_sha256=capture["sha256"]))
+        if not evidence:
+            raise HTTPException(404, "No captured releases for this case")
+        packet = case_history(evidence, published_by=published_by, known_by=known_by)
+        
+        # Verify the packet can be replayed identically (regression test for fabricated cases)
+        verify_packet(packet)
+        
+        return packet
+
+
 @router.get("/status")
 def status():
     with opened() as journal:

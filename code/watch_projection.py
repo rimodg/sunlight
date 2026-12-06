@@ -74,6 +74,8 @@ def scalar(value, kind, path):
         valid = type(value) is bool
     elif kind == "count":
         valid = type(value) is int and value >= 0
+    elif kind == "string":
+        valid = isinstance(value, str)
     if not valid:
         raise FieldRefusal(path, "invalid_" + kind)
     return value

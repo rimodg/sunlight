@@ -6,7 +6,7 @@ from watch_journal import utc
 from datetime import datetime
 import re
 
-VERSION = "sunlight.watch-examination.v2"
+VERSION = "sunlight.watch-examination.v3"
 
 
 def input_basis(rule, record, fields, currency):
@@ -48,7 +48,7 @@ def input_basis(rule, record, fields, currency):
     return {"available": bool(available), "requires": requires}
 
 
-def procurement(record):
+def procurement(record, profile_name="uk_central_government"):
     """Run the existing profile's complete TCA rule family without retuning it.
 
     This is a structural screen, not a price-comparable, delivery or arms run.
@@ -56,8 +56,9 @@ def procurement(record):
     """
     from sunlight_core import SunlightPipeline
     from tca_rules import TCAGraphRuleEngineAdapter, _extract
-    from jurisdiction_profile import UK_CENTRAL_GOVERNMENT
-    grapher = TCAGraphRuleEngineAdapter(profile=UK_CENTRAL_GOVERNMENT)
+    from jurisdiction_profile import PROFILES
+    profile = PROFILES[profile_name]
+    grapher = TCAGraphRuleEngineAdapter(profile=profile)
     pipeline = SunlightPipeline(grapher=grapher)
     dossier = pipeline.process(pipeline.ingest(record))
     if dossier.errors or dossier.graph is None:
@@ -66,7 +67,7 @@ def procurement(record):
     log = dossier.graph["metadata"]["rule_fire_log"]
     fields = _extract(dossier)
     for rule in grapher.engine.rules:
-        basis = input_basis(rule.rule_id, record, fields, UK_CENTRAL_GOVERNMENT.currency)
+        basis = input_basis(rule.rule_id, record, fields, profile.currency)
         relations = sorted({edge["type"] for edge in dossier.graph["edges"] if edge.get("rule") == rule.rule_id})
         if not basis["available"]:
             status = "UNASSESSABLE"
@@ -76,14 +77,14 @@ def procurement(record):
             status = "DOCUMENTED_SIGNAL"
         else:
             status = "INDICATOR"
-        results.append({"rule": rule.rule_id, "dimension": rule.layer,
+        results.append({"rule": rule.rule_id, "profile": profile_name, "rule_version": dossier.graph["metadata"]["rule_set_version"], "dimension": rule.layer,
                         "status": status, "rule_fired": log[rule.rule_id],
                         "input_basis": basis, "relation_types": relations,
                         "citation": rule.evidence, "description": rule.description.replace("\u2014", ";")})
     return results
 
 
-def examine(observations, as_of, *, procurement_reader=procurement):
+def examine(observations, as_of, *, procurement_reader=None):
     cutoff = utc(as_of)
     admitted = [r for r in observations if utc(r["captured_at"]) <= cutoff and
                 (r.get("published_at") is None or utc(r["published_at"]) <= cutoff)]
@@ -111,7 +112,13 @@ def examine(observations, as_of, *, procurement_reader=procurement):
                 continue
             if r["category"] == "procurement":
                 try:
-                    outputs = procurement_reader(r["record"])
+                    if procurement_reader is not None:
+                        outputs = procurement_reader(r["record"])
+                    elif r.get("profile"):
+                        outputs = procurement(r["record"], r["profile"])
+                    else:
+                        outputs = []
+                        questions.append({"observation": r["id"], "reason": "jurisdiction_profile_unassigned", "status": "UNASSESSABLE"})
                 except ImportError:
                     outputs = []
                     questions.append({"observation": r["id"], "reason": "procurement_runtime_unavailable", "status": "UNASSESSABLE"})
@@ -120,7 +127,7 @@ def examine(observations, as_of, *, procurement_reader=procurement):
                 questions.append({"observation": r["id"], "reason": "aid_reporting_observation_only", "status": "UNASSESSABLE"})
             for output in outputs:
                 readings.append({**output, "observation": r["id"], "evidence": r["evidence"],
-                                 "id": digest({"observation": r["id"], "rule": output["rule"], "version": VERSION})})
+                                 "id": digest({"observation": r["id"], "rule": output["rule"], "profile": r.get("profile"), "version": VERSION})})
             if r.get("published_at") is None:
                 questions.append({"observation": r["id"], "reason": "publication_time_not_supplied", "status": "UNAVAILABLE"})
     by_id = {r["id"]: r for r in history}

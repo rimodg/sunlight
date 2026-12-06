@@ -50,6 +50,8 @@ from __future__ import annotations
 import hashlib
 import json
 import uuid
+
+from award_finance import release_finance
 from dataclasses import dataclass, field, asdict
 from datetime import datetime, timezone
 from enum import Enum
@@ -282,6 +284,7 @@ class ContractDossier:
     # dossier. Reports what the engines saw at input; never modifies
     # composite math (constitutionally asserted in tests).
     ingestion_quality: Optional[Any] = None
+    financial_trace: Optional[Dict] = None
 
     def advance(self, stage: PipelineStage, duration_ms: float = 0):
         """Move to the next pipeline stage. Records timing."""
@@ -446,6 +449,7 @@ class SunlightPipeline:
         """Create a dossier from raw OCDS data. Entry point."""
         dossier = ContractDossier(
             raw_ocds=raw_ocds,
+            financial_trace=release_finance(raw_ocds),
             ocid=raw_ocds.get("ocid", ""),
             mode=mode,
         )
