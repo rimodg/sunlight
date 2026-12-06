@@ -1,9 +1,37 @@
+from decimal import Decimal
+from itertools import permutations
+
 import pytest
 from fastapi.testclient import TestClient
 
 from api import app
 from award_finance import release_finance
+from case_history import case_history, observation
+from linkage_assessment import assess_linkage
 from sunlight_core import ExecutionMode, SunlightPipeline
+
+
+def test_linked_award_value_is_independent_of_award_and_contract_order():
+    awards = [
+        {'id': 'A', 'value': {'amount': 100, 'currency': 'GBP'}},
+        {'id': 'B', 'value': {'amount': 150, 'currency': 'GBP'}},
+    ]
+    contracts = [
+        {'id': 'X', 'awardID': 'A', 'value': {'amount': 50, 'currency': 'GBP'}},
+        {'id': 'Y', 'awardID': 'B', 'value': {'amount': 50, 'currency': 'GBP'}},
+    ]
+    for award_order in permutations(awards):
+        for contract_order in permutations(contracts):
+            record = {
+                'ocid': 'test-process', 'id': 'release-1', 'date': '2026-01-01T00:00:00Z',
+                'awards': list(award_order), 'contracts': list(contract_order),
+            }
+            packet = case_history([observation('test-publisher', record, record['date'])])
+            coverage = assess_linkage(packet)['coverage']
+            value = coverage['value_coverage']['GBP']
+            assert Decimal(value['numerator']) == Decimal(value['denominator']) == 250
+            assert Decimal(value['ratio']) == 1
+            assert Decimal(coverage['unlinked_award_value']['GBP']) == 0
 
 
 @pytest.mark.parametrize(('profile', 'currency'), [

@@ -115,12 +115,15 @@ def _eligible_awards(financial_links: List[Dict], observations: List[Dict]) -> L
 
 def _eligible_contracts(financial_links: List[Dict], observations: List[Dict]) -> List[Dict]:
     """Get all eligible (distinct, non-cancelled, non-superseded) contracts from observations."""
+    from watch_identity import digest
     all_contracts = []
     for obs in observations:
         record = obs.get('record', {})
         evidence_id = obs.get('reference', {}).get('identifier')
         evidence_date = obs.get('reference', {}).get('published_at', '')
         ocid = record.get('ocid', '')
+        # The observation's evidence digest (used in financial_links as contract_evidence)
+        obs_evidence_digest = digest(obs)
         for contract in record.get('contracts', []):
             cid = contract.get('id')
             if cid and isinstance(cid, str) and cid.strip():
@@ -130,14 +133,15 @@ def _eligible_contracts(financial_links: List[Dict], observations: List[Dict]) -
                 award_observations = []
                 for fl in financial_links:
                     contract_obj = fl.get('contract', {})
-                    if contract_obj.get('id') == cid and fl.get('contract_evidence') == obs.get('reference', {}).get('identifier'):
+                    # Match by contract ID and by evidence digest (not the release identifier)
+                    if contract_obj.get('id') == cid and fl.get('contract_evidence') == digest(obs):
                         status = fl.get('status', 'unlinked')
                         award_id = fl.get('award_id')
                         award_observations = fl.get('award_observations', [])
                         break
                 all_contracts.append({
                     'ocid': ocid,
-                    'evidence': obs.get('reference', {}).get('identifier'),
+                    'evidence': evidence_id,
                     'evidence_date': evidence_date,
                     'id': cid,
                     'award_id': award_id,
@@ -151,7 +155,7 @@ def _eligible_contracts(financial_links: List[Dict], observations: List[Dict]) -
 
 def _compute_coverage(financial_links: List[Dict], observations: List[Dict]) -> Dict:
     """Compute comprehensive financial coverage metrics."""
-    # Get eligible awards and contracts
+    # Get eligible awards and contracts (deduplicated to latest version)
     eligible_awards = _eligible_awards(financial_links, observations)
     eligible_contracts = _eligible_contracts(financial_links, observations)
     
@@ -168,6 +172,20 @@ def _compute_coverage(financial_links: List[Dict], observations: List[Dict]) -> 
     # Track which contracts have been counted for linked contract value (by canonical identity)
     counted_linked_contracts = set()
     
+    # Build a map from award_id to award value from eligible_awards (deduplicated to latest version)
+    # This ensures we use the latest/corrected award value for linked award value calculation
+    award_id_to_value = {}
+    for award in eligible_awards:
+        award_id = award.get('award_id')
+        if award_id:
+            award_value = award.get('award_value')
+            if award_value:
+                ocid = award.get('ocid', '')
+                currency = _get_currency(award_value)
+                amount = _normalize_amount(award_value.get('amount'))
+                if currency and amount is not None:
+                    award_id_to_value[(ocid, award_id)] = (currency, amount)
+
     # Build a map from contract_id to contract value from eligible_contracts (deduplicated to latest version)
     # This ensures we use the latest/corrected contract value for linked contract value calculation
     contract_id_to_value = {}
@@ -182,103 +200,86 @@ def _compute_coverage(financial_links: List[Dict], observations: List[Dict]) -> 
                 if currency and amount is not None:
                     contract_id_to_value[(ocid, cid)] = (currency, amount)
     
-    # Track unknown values
-    awards_with_unknown_value = 0
-    contracts_with_unknown_value = 0
-    
     # Build a map from evidence digest to observation for quick lookup
+    from watch_identity import digest
     obs_by_evidence = {}
     for obs in observations:
-        # The evidence digest is the digest of the entire observation item
-        from watch_identity import digest
         obs_digest = digest(obs)
         obs_by_evidence[obs_digest] = obs
     
+    # Build a map from contract evidence (evidence digest) to ocid for looking up canonical contract identity
+    contract_evidence_to_ocid = {}
+    for obs in observations:
+        obs_evidence = digest(obs)
+        ocid = obs.get('record', {}).get('ocid', '')
+        for contract in obs.get('record', {}).get('contracts', []):
+            cid = contract.get('id')
+            if cid:
+                contract_evidence_to_ocid[obs_evidence] = ocid
+
     # Process financial links to find linked relationships
-    # Track which awards have already been counted for linked value to avoid double-counting
+    # Track which awards have already been counted for linked award value to avoid double-counting
     # Use (ocid, award_id) as key to identify the same economic award across releases
     counted_linked_awards = set()
     
-    # Build a map from award_id to award value from eligible_awards (which are already deduplicated to latest version)
-    # This ensures we use the latest/corrected award value for linked award value calculation
-    award_id_to_value = {}
-    for award in eligible_awards:
-        award_id = award.get('award_id')
-        if award_id:
-            award_value = award.get('award_value')
-            if award_value:
-                ocid = award.get('ocid', '')
-                currency = _get_currency(award_value)
-                amount = _normalize_amount(award_value.get('amount'))
+    for fl in financial_links:
+        if fl.get('status') != 'linked':
+            continue
+
+        award_id = fl.get('award_id')
+        contract = fl.get('contract', {})
+        contract_id = contract.get('id')
+        contract_evidence = fl.get('contract_evidence')
+
+        # Find the award evidence (use first for linked_award_keys tracking)
+        award_evidence = None
+        for ao in fl.get('award_observations', []):
+            award_evidence = ao.get('evidence')
+            break
+
+        if award_evidence and award_id:
+            linked_award_keys.add((award_evidence, award_id))
+
+        # Use canonical contract identity (ocid, contract_id) for tracking linked contracts
+        # Get ocid from the contract's observation
+        ocid = contract_evidence_to_ocid.get(contract_evidence)
+        if ocid and contract_id:
+            linked_contract_keys.add((ocid, contract_id))
+
+        # Track linked contract value using canonical contract identity
+        # to avoid double-counting republications
+        contract_value = contract.get('value')
+        if contract_value and ocid and contract_id:
+            contract_key = (ocid, contract_id)
+            if contract_key not in counted_linked_contracts:
+                counted_linked_contracts.add(contract_key)
+                currency = _get_currency(contract_value)
+                amount = _normalize_amount(contract_value.get('amount'))
                 if currency and amount is not None:
-                    award_id_to_value[(ocid, award_id)] = (currency, amount)
-    
-        # Build a map from contract evidence (evidence digest) to ocid for looking up canonical contract identity
-        contract_evidence_to_ocid = {}
-        for obs in observations:
-            # The observation's evidence digest is the digest of the entire observation item
-            from watch_identity import digest
-            obs_evidence = digest(obs)
-            ocid = obs.get('record', {}).get('ocid', '')
-            for contract in obs.get('record', {}).get('contracts', []):
-                cid = contract.get('id')
-                if cid:
-                    # The contract's evidence is the observation's evidence digest
-                    contract_evidence_to_ocid[obs_evidence] = ocid
+                    linked_contract_value_by_currency[currency] += amount
         
-        for fl in financial_links:
-            if fl.get('status') == 'linked':
-                award_id = fl.get('award_id')
-                contract = fl.get('contract', {})
-                contract_id = contract.get('id')
-                contract_evidence = fl.get('contract_evidence')
-                
-                # Find the award evidence (use first for linked_award_keys tracking)
-                award_evidence = None
-                for ao in fl.get('award_observations', []):
-                    award_evidence = ao.get('evidence')
-                    break
-                
-                if award_evidence and award_id:
-                    linked_award_keys.add((award_evidence, award_id))
-                
-                # Use canonical contract identity (ocid, contract_id) for tracking linked contracts
-                # Get ocid from the contract's observation
-                ocid = contract_evidence_to_ocid.get(contract_evidence)
-                if ocid and contract_id:
-                    linked_contract_keys.add((ocid, contract_id))
-                
-                # Track linked contract value using canonical contract identity
-                # to avoid double-counting republications
-                contract_value = contract.get('value')
-                if contract_value and ocid and contract_id:
-                    contract_key = (ocid, contract_id)
-                    if contract_key not in counted_linked_contracts:
-                        counted_linked_contracts.add(contract_key)
-                        currency = _get_currency(contract_value)
-                        amount = _normalize_amount(contract_value.get('amount'))
-                        if currency and amount is not None:
-                            linked_contract_value_by_currency[currency] += amount
-            
-            # Find the ocid for this award_id using the financial link's award observations
-            # The award_observations contain evidence digests that match observation digests
-            ocid = None
-            for ao in fl.get('award_observations', []):
-                ao_evidence = ao.get('evidence')
-                obs = obs_by_evidence.get(ao_evidence)
-                if obs:
-                    ocid = obs.get('record', {}).get('ocid', '')
-                    if ocid:
-                        break
-            
-            if award_id and ocid:
-                award_key = (ocid, award_id)
-                if award_key not in counted_linked_awards:
-                    counted_linked_awards.add(award_key)
-                    # Use the deduplicated eligible_awards value
-                    if award_key in award_id_to_value:
-                        currency, amount = award_id_to_value[award_key]
-                        linked_award_value_by_currency[currency] += amount
+        # Find the ocid for this award_id using the FIRST award observation
+        # (which corresponds to the actual linked award)
+        ocid = None
+        award_observations = fl.get('award_observations', [])
+        if award_observations:
+            ao_evidence = award_observations[0].get('evidence')
+            obs = obs_by_evidence.get(ao_evidence)
+            if obs:
+                ocid = obs.get('record', {}).get('ocid', '')
+
+        if award_id and ocid:
+            award_key = (ocid, award_id)
+            if award_key not in counted_linked_awards:
+                counted_linked_awards.add(award_key)
+                # Use the deduplicated eligible_awards value
+                if award_key in award_id_to_value:
+                    currency, amount = award_id_to_value[award_key]
+                    linked_award_value_by_currency[currency] += amount
+
+    # Track unknown values
+    awards_with_unknown_value = 0
+    contracts_with_unknown_value = 0
     
     # Compute total award values per currency
     for award in eligible_awards:
