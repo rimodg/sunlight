@@ -306,13 +306,13 @@ def _compute_coverage(financial_links: List[Dict], observations: List[Dict]) -> 
             # Find the award's value from eligible_award_values
             if award_key in eligible_award_values:
                 # We need the original amount object for comparison
-                for obs in observations:
-                    if obs.get('reference', {}).get('identifier') == award_evidence:
-                        for a in obs.get('record', {}).get('awards', []):
-                            if a.get('id') == award_id:
-                                award_value_obj = a.get('value')
-                                break
-                        break
+                # award_evidence is the observation digest, use obs_by_evidence map
+                obs = obs_by_evidence.get(award_evidence)
+                if obs:
+                    for a in obs.get('record', {}).get('awards', []):
+                        if a.get('id') == award_id:
+                            award_value_obj = a.get('value')
+                            break
             
             # Compare currencies
             currency_comparison = compare_currencies(award_value_obj, contract.get('value'))
@@ -368,10 +368,10 @@ def _compute_coverage(financial_links: List[Dict], observations: List[Dict]) -> 
         if norm.amount is not None and norm.currency:
             eligible_award_value_by_currency[norm.currency] += norm.amount
     
-    # Linked award values per currency (from linked relationships)
+    # Linked award values per currency (from linked award identities - entity-based, not relationship-based)
+    # This ensures each economic award is counted exactly once, regardless of how many contracts link to it
     linked_award_value_by_currency = defaultdict(Decimal)
-    for rel in linked_relationships:
-        award_key = rel['award_key']
+    for award_key in LA:
         if award_key in eligible_award_values:
             norm = eligible_award_values[award_key]
             if norm.amount is not None and norm.currency:

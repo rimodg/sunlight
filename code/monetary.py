@@ -195,6 +195,29 @@ def compare_currencies(
     award_amount = award_norm.amount
     contract_amount = contract_norm.amount
     
+    # Check for invalid/non-finite monetary values first
+    if award_norm.status != MonetaryStatus.KNOWN_POSITIVE and award_norm.status != MonetaryStatus.KNOWN_ZERO and award_norm.status != MonetaryStatus.NEGATIVE:
+        return CurrencyComparison(
+            award_currency=award_currency,
+            contract_currency=contract_currency,
+            status="UNKNOWN_CURRENCY",
+            award_amount=award_amount,
+            contract_amount=contract_amount,
+            evidence="award monetary value invalid or missing",
+            reason=f"Award monetary value is {award_norm.status.lower().replace('_', ' ')}"
+        )
+    
+    if contract_norm.status != MonetaryStatus.KNOWN_POSITIVE and contract_norm.status != MonetaryStatus.KNOWN_ZERO and contract_norm.status != MonetaryStatus.NEGATIVE:
+        return CurrencyComparison(
+            award_currency=award_currency,
+            contract_currency=contract_currency,
+            status="UNKNOWN_CURRENCY",
+            award_amount=award_amount,
+            contract_amount=contract_amount,
+            evidence="contract monetary value invalid or missing",
+            reason=f"Contract monetary value is {contract_norm.status.lower().replace('_', ' ')}"
+        )
+    
     # Build evidence string
     evidence_parts = []
     if award_currency:

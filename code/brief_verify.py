@@ -746,14 +746,35 @@ def _format_amount(amount: float, currency: str) -> str:
 
 
 def _format_amount_no_currency(amount: Any) -> str:
-    """Format amount with commas, no currency. Handles float, int, Decimal, and string inputs."""
+    """Format amount with commas, no currency. Handles float, int, Decimal, and string inputs.
+    Preserves decimal precision from string inputs."""
     if amount is None:
         return "0"
     try:
+        # Preserve original string precision for decimal amounts
+        if isinstance(amount, str):
+            # Check if it's a decimal string with fractional part
+            if '.' in amount:
+                # Split into integer and fractional parts
+                int_part, frac_part = amount.split('.', 1)
+                # Remove trailing zeros from fractional part but keep at least one digit
+                frac_part = frac_part.rstrip('0')
+                if not frac_part:
+                    frac_part = '0'
+                # Format integer part with commas
+                int_val = int(int_part) if int_part else 0
+                return f"{int_val:,}.{frac_part}"
+            else:
+                # Integer string
+                int_val = int(amount) if amount else 0
+                return f"{int_val:,}"
+        # For non-string types (Decimal, float, int), use Decimal formatting
         dec = Decimal(str(amount))
         if dec == dec.to_integral_value():
             return f"{dec:,.0f}"
-        return f"{dec:,.2f}".rstrip('0').rstrip('.')
+        # For decimal values, format with 2 decimal places but don't strip trailing zeros
+        s = f"{dec:,.2f}"
+        return s
     except (ValueError, TypeError, ArithmeticError):
         return str(amount)
 
@@ -841,30 +862,35 @@ def _extract_observation_data(obs: dict) -> dict:
     tender_amount = tender_value.get('amount', 0)
     tender_currency = tender_value.get('currency', '')
     
-    # Extract awards
+    # Extract awards using shared monetary normalization
+    from monetary import normalize_monetary
     awards = []
     for award in record.get('awards', []):
         value = award.get('value', {})
         award_suppliers = award.get('suppliers', [])
         supplier_names = [s.get('name', '') for s in award_suppliers if isinstance(s, dict)]
+        norm = normalize_monetary(value)
         awards.append({
             'id': award.get('id', ''),
             'date': award.get('date', ''),
             'status': award.get('status', ''),
-            'amount': value.get('amount', 0),
-            'currency': value.get('currency', ''),
+            'amount': norm.amount,
+            'currency': norm.currency,
+            'monetary_status': norm.status,
             'suppliers': supplier_names
         })
     
-    # Extract contracts
+    # Extract contracts using shared monetary normalization
     contracts = []
     for contract in record.get('contracts', []):
         value = contract.get('value', {})
+        norm = normalize_monetary(value)
         contracts.append({
             'id': contract.get('id', ''),
             'awardID': contract.get('awardID', ''),
-            'amount': value.get('amount', 0),
-            'currency': value.get('currency', ''),
+            'amount': norm.amount,
+            'currency': norm.currency,
+            'monetary_status': norm.status,
             'status': contract.get('status', ''),
             'dateSigned': contract.get('dateSigned', ''),
             'aboveThreshold': contract.get('aboveThreshold', False)
@@ -984,7 +1010,20 @@ def render_canonical_brief(packet: dict) -> str:
         seen = set()
         result = []
         for item in lst:
-            key = item if not isinstance(item, dict) else json.dumps(item, sort_keys=True)
+            # Handle Decimal and other non-JSON-serializable types in dicts
+            def make_serializable(obj):
+                if isinstance(obj, dict):
+                    return {k: make_serializable(v) for k, v in obj.items()}
+                elif isinstance(obj, list):
+                    return [make_serializable(v) for v in obj]
+                elif isinstance(obj, Decimal):
+                    return str(obj)
+                elif isinstance(obj, (str, int, float, bool)) or obj is None:
+                    return obj
+                else:
+                    return str(obj)
+            
+            key = item if not isinstance(item, dict) else json.dumps(make_serializable(item), sort_keys=True)
             if key not in seen:
                 seen.add(key)
                 result.append(item)
@@ -1009,14 +1048,15 @@ def render_canonical_brief(packet: dict) -> str:
     if all_sources:
         source_name, publisher_domain = _detect_source_name(all_sources[0])
     
-    # Award info
+    # Award info - use shared monetary normalization
     award_amounts_by_currency = {}
     award_ids = []
     for award in all_awards:
-        amount = award.get('amount', 0)
+        amount = award.get('amount')
         currency = award.get('currency', '')
         aid = award.get('id', '')
-        if amount > 0:
+        # Include known amounts (including zero)
+        if amount is not None:
             key = currency
             if key not in award_amounts_by_currency:
                 award_amounts_by_currency[key] = amount
@@ -1030,13 +1070,14 @@ def render_canonical_brief(packet: dict) -> str:
     contract_dates = []
     contract_statuses = []
     for contract in all_contracts:
-        amount = contract.get('amount', 0)
+        amount = contract.get('amount')
         currency = contract.get('currency', '')
         cid = contract.get('id', '')
         aid = contract.get('awardID', '')
         date = contract.get('dateSigned', '')
         status = contract.get('status', '')
-        if amount > 0:
+        # Include known amounts (including zero)
+        if amount is not None:
             key = currency
             if key not in contract_amounts_by_currency:
                 contract_amounts_by_currency[key] = amount
@@ -1416,10 +1457,10 @@ def render_canonical_brief(packet: dict) -> str:
             lines.append(f"Release {i+1} (Contract Notice): {release_id}")
             for award in od.get('awards', []):
                 aid = award.get('id', '')
-                amount = award.get('amount', 0)
+                amount = award.get('amount')
                 currency = award.get('currency', '')
                 full_award_id = f"{ocid}-{aid}" if aid and not aid.startswith('ocds-') else aid
-                if amount > 0:
+                if amount is not None and amount > 0:
                     lines.append(f"  Award: {full_award_id} ({currency} {_format_amount_no_currency(amount)})")
                 else:
                     lines.append(f"  Award: {full_award_id} (no value in this release)")
@@ -1427,13 +1468,16 @@ def render_canonical_brief(packet: dict) -> str:
             for contract in od['contracts']:
                 cid = contract.get('id', '')
                 aid = contract.get('awardID', '')
-                amount = contract.get('amount', 0)
+                amount = contract.get('amount')
                 currency = contract.get('currency', '')
                 status = contract.get('status', '')
                 date_signed = contract.get('dateSigned', '')
                 above_threshold = contract.get('aboveThreshold', False)
                 
-                lines.append(f"  Contract: {cid} ({currency} {_format_amount_no_currency(amount)})")
+                if amount is not None:
+                    lines.append(f"  Contract: {cid} ({currency} {_format_amount_no_currency(amount)})")
+                else:
+                    lines.append(f"  Contract: {cid} ({currency} no value)")
                 lines.append("    │")
                 lines.append(f"    ├─ Signed: {date_signed[:10]} ({source_name})")
                 lines.append(f"    ├─ Above threshold: {'Yes' if above_threshold else 'No'}")
