@@ -104,3 +104,6 @@ is recorded with `scripts/record_decision.py`; see `docs/ACTION_LOG_2026-11-24.m
 Publication fields are carried exactly as published; no consistency
 judgement is made about them (for example, an award's `datePublished` can
 precede its `date` in the source data).
+## Investigative case review
+
+Run `python3 scripts/build_timing_casebook.py` from the repository root. The offline reader checks the sealed observation, rule, roster, inbox and decision log. It matches each archived D3 Tenders response to the review manifest by digest, extracts the identified award, and checks its dates and method against the observation. The casebook distinguishes source review from primary confirmation and includes the standing human decision. The original publisher supplies both feeds. The manifest establishes which archived bytes were reviewed. Authentication of the original publication requires separate evidence.
