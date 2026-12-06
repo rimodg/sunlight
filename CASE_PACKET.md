@@ -26,13 +26,13 @@
 
 | Dimension | Finding | Evidence | Confidence |
 |-----------|---------|----------|------------|
-| **Award-Contract Link** | **UNRESOLVED** — Cross-release award-contract link unresolved | Core financial_links: award ID mismatch across releases (award 1 in release 107401-2026 vs contract award 2 in release 111036-2026) | High |
+| **Award-Contract Link** | **UNRESOLVED** — Cross-release award-contract link unresolved | Core financial_links: award ID mismatch across releases | High |
 | **Currency Consistency** | **MISMATCH** — Award in GBP 669,612, Contract in EUR 669,612 | Release 1 award.value.currency=GBP; Release 2 contract.value.currency=EUR | High |
 | **Procurement Method** | **DIRECT AWARD** — Single supplier, intellectual property exemption (PA23 Sch.5) | tender.procurementMethod=direct; rationale=2023/54 | High |
 | **Competition** | **NOT APPLICABLE** — Direct award, no competition expected | procurementMethod=direct, 1 tenderer implied | High |
 | **Financial Trace** | **INCOMPLETE** — No cross-release link | release_finance: 2 releases, 0 cross-release links | High |
 
-**Overall Structural Verdict:** UNRESOLVED — The 2 Find a Tender releases for this OCID do not establish a verifiable award-to-contract chain via awardID.
+**Overall Structural Verdict:** UNRESOLVED — Cross-release award ID mismatch prevents verifiable chain
 
 ---
 
@@ -70,6 +70,7 @@ Release 2 (Contract Notice): 111036-2026
     ├─ AwardID: 2 ✓ MATCHES award in SAME release
     └─ Currency: EUR (MISMATCH with award in GBP)
 
+Cross-release link: UNRESOLVED
 ```
 
 **Cross-release link: NONE** — Award ID `1` ≠ Award ID `2`. Contract references award ID `2` which only exists in a later release.

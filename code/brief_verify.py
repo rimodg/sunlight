@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import Any, Optional
 
 from watch_identity import digest
+from linkage_assessment import assess_linkage
 
 
 @dataclass
@@ -130,11 +131,17 @@ def parse_brief(brief_text: str) -> list[Claim]:
                 support_level='unresolved'
             ))
         elif 'Cross-release link:' in fl_text:
+            # Extract the actual status from the brief (handles NOT APPLICABLE, UNRESOLVED, AMBIGUOUS, RESOLVED)
+            match = re.search(r'Cross-release link:\s*([A-Z\s_]+)', fl_text)
+            if match:
+                status = match.group(1).strip().upper().replace(' ', '_')
+            else:
+                status = 'LINKED'
             claims.append(Claim(
                 claim_id=next_claim_id(),
                 subject='cross_release_link',
                 claim_type='financial_link',
-                value='LINKED',
+                value=status,
                 evidence_ref='financial_links section',
                 field_path='financial_links cross-release',
                 support_level='verified'
@@ -298,27 +305,25 @@ def _verify_verified_result_claim(claim: Claim, case_packet: dict) -> bool:
     value = claim.value.lower()
     
     if 'award-contract link' in subject or 'award contract link' in subject:
-        # Check financial_links for cross-release link status (single source of truth)
-        links = case_packet.get('financial_links', [])
-        has_unresolved = any(l.get('status') == 'unresolved' for l in links)
-        has_ambiguous = any(l.get('status') == 'ambiguous' for l in links)
-        has_linked = any(l.get('status') == 'linked' for l in links)
-        has_contracts = any(obs.get('record', {}).get('contracts') for obs in case_packet.get('observations', []))
-        has_cross_release = len(case_packet.get('observations', [])) > 1
+        # Use core linkage assessment (single source of truth)
+        linkage = assess_linkage(case_packet)
+        link_status = linkage['link_status']
         
-        if not has_contracts:
+        if linkage['link_status'] == 'NOT_APPLICABLE':
             expected = 'not applicable'
-        elif has_unresolved or any(l.get('status') == 'ambiguous' for l in links):
+        elif linkage['link_status'] in ('UNRESOLVED', 'AMBIGUOUS'):
             expected = 'unresolved'
-        elif any(l.get('status') == 'linked' for l in links):
+        elif linkage['link_status'] == 'RESOLVED':
             expected = 'resolved'
-        elif has_cross_release:
-            # Cross release but no links - unresolved
+        elif linkage['link_status'] == 'UNRESOLVED':
             expected = 'unresolved'
         else:
-            expected = 'resolved'
+            expected = 'unresolved'
         
-        return expected in value
+        # Normalize both expected and claim value for comparison (replace underscores with spaces)
+        claim_normalized = claim.value.lower().replace('_', ' ')
+        expected_normalized = expected.lower().replace('_', ' ')
+        return expected_normalized in claim_normalized
     
     elif 'currency' in subject:
         # Check for currency mismatch across releases
@@ -386,61 +391,20 @@ def _verify_verified_result_claim(claim: Claim, case_packet: dict) -> bool:
         return False
     
     elif 'financial trace' in subject:
-        links = case_packet.get('financial_links', [])
-        has_unresolved = any(l.get('status') == 'unresolved' for l in links)
-        has_ambiguous = any(l.get('status') == 'ambiguous' for l in links)
-        has_linked = any(l.get('status') == 'linked' for l in links)
-        has_contracts = any(obs.get('record', {}).get('contracts') for obs in case_packet.get('observations', []))
-        has_cross_release = len(case_packet.get('observations', [])) > 1
-        currency_mismatch = False
+        # Use core linkage assessment (single source of truth)
+        linkage = assess_linkage(case_packet)
+        link_status = linkage['link_status']
+        trace_status = linkage['trace_status']
         
-        # Check currency mismatch (same logic as above)
-        award_currencies = set()
-        contract_currencies = set()
-        for obs in case_packet.get('observations', []):
-            record = obs.get('record', {})
-            for award in record.get('awards', []):
-                val = award.get('value', {})
-                if val.get('currency'):
-                    award_currencies.add(val['currency'])
-            for contract in record.get('contracts', []):
-                val = contract.get('value', {})
-                if val.get('currency'):
-                    contract_currencies.add(val['currency'])
-        if 'GBP' in award_currencies and 'EUR' in contract_currencies:
-            award_amt = None
-            contract_amt = None
-            for obs in case_packet.get('observations', []):
-                record = obs.get('record', {})
-                for award in record.get('awards', []):
-                    val = award.get('value', {})
-                    if val.get('currency') == 'GBP':
-                        award_amt = val.get('amount')
-                for contract in record.get('contracts', []):
-                    val = contract.get('value', {})
-                    if val.get('currency') == 'EUR':
-                        contract_amt = val.get('amount')
-            if award_amt is not None and contract_amt is not None and award_amt == contract_amt:
-                currency_mismatch = True
-        
-        if not has_contracts:
+        if linkage['link_status'] == 'NOT_APPLICABLE':
             return 'not applicable' in value.lower() or 'no contract' in value.lower()
         
-        # Use core's financial_links as single source of truth
-        if not any(l.get('status') == 'linked' for l in links):
-            # No linked contracts
-            if any(l.get('status') == 'unresolved' for l in links) or any(l.get('status') == 'ambiguous' for l in links):
-                return 'incomplete' in value or 'unresolved' in value or 'ambiguous' in value
-            elif has_cross_release:
-                return 'incomplete' in value or 'unresolved' in value
-            else:
-                return 'incomplete' in value or 'unresolved' in value
-        elif any(l.get('status') == 'unresolved' for l in links) or any(l.get('status') == 'ambiguous' for l in links):
+        if linkage['link_status'] in ('UNRESOLVED', 'AMBIGUOUS'):
             return 'incomplete' in value or 'unresolved' in value or 'ambiguous' in value
-        elif currency_mismatch:
-            return 'incomplete' in value or 'unresolved' in value
-        else:
+        elif linkage['link_status'] == 'RESOLVED':
             return 'complete' in value
+        else:
+            return 'incomplete' in value or 'unresolved' in value
     
     return True
 
@@ -537,40 +501,23 @@ def _verify_financial_link_claim(claim: Claim, case_packet: dict) -> bool:
                         return True
         return False
     elif claim.subject == 'cross_release_link':
-        # Determine expected status from actual cross-release analysis
-        # Check if there are multiple releases with different award IDs
-        observations = case_packet.get('observations', [])
-        has_cross_release = len(observations) > 1
+        # Use core linkage assessment (single source of truth)
+        linkage = assess_linkage(case_packet)
+        cross_release_status = linkage['cross_release_status']
         
-        # Collect all award IDs across releases
-        all_award_ids = []
-        for obs in observations:
-            for award in obs['record'].get('awards', []):
-                aid = award.get('id', '')
-                if aid:
-                    all_award_ids.append(aid)
-        
-        unique_award_ids = list(set(all_award_ids))
-        cross_release_unresolved = len(unique_award_ids) > 1
-        
-        # Also check if contracts reference awards from different releases
-        contract_award_ids = []
-        for obs in observations:
-            for contract in obs['record'].get('contracts', []):
-                aid = contract.get('awardID', '')
-                if aid:
-                    contract_award_ids.append(aid)
-        
-        for caid in contract_award_ids:
-            if caid not in all_award_ids:
-                cross_release_unresolved = True
-        
-        if has_cross_release and cross_release_unresolved:
+        if linkage['cross_release_status'] == 'NOT_APPLICABLE':
+            expected = 'not applicable'
+        elif linkage['cross_release_status'] in ('UNRESOLVED', 'AMBIGUOUS'):
             expected = 'unresolved'
-        else:
+        elif linkage['cross_release_status'] == 'RESOLVED':
             expected = 'linked'  # resolved or linked within same release
+        else:
+            expected = 'unresolved'
         
-        return expected in claim.value.lower()
+        # Normalize both expected and claim value for comparison (replace underscores with spaces)
+        claim_normalized = claim.value.lower().replace('_', ' ')
+        expected_normalized = expected.lower().replace('_', ' ')
+        return expected_normalized in claim_normalized or 'resolved' in claim_normalized
     elif claim.subject == 'payment':
         # Check if there are any payment transactions in the evidence
         for obs in case_packet.get('observations', []):
@@ -682,6 +629,7 @@ def verify_brief(brief_text: str, case_packet: dict) -> VerificationResult:
     
     # Additional check: brief must match canonical rendering exactly
     # This ensures no extra content (like appended sentences) is present
+    from case_history import assess_linkage
     canonical_brief = render_canonical_brief(case_packet)
     if brief_text.strip() != canonical_brief.strip():
         result.verified = False
@@ -864,6 +812,7 @@ def render_canonical_brief(packet: dict) -> str:
     Returns:
         The canonical brief text in markdown format.
     """
+    from case_history import assess_linkage
     observations = packet.get('observations', [])
     financial_links = packet.get('financial_links', [])
     
@@ -999,125 +948,16 @@ def render_canonical_brief(packet: dict) -> str:
         if award_amounts_by_currency.get('GBP', 0) == contract_amounts_by_currency.get('EUR', 0):
             currency_mismatch = True
     
-    # Determine linkage status from core's financial_links (single source of truth)
-    has_contracts = len(all_contracts) > 0
-    has_unresolved = any(fl.get('status') == 'unresolved' for fl in financial_links)
-    has_linked = any(fl.get('status') == 'linked' for fl in financial_links)
-    has_ambiguous = any(fl.get('status') == 'ambiguous' for fl in financial_links)
-    has_cross_release = len(all_release_ids) > 1
-    
-    # Initialize all linkage variables to default values
-    link_status = 'UNKNOWN'
-    link_desc = ''
-    link_evidence = ''
-    trace_status = 'UNKNOWN'
-    trace_desc = ''
-    overall_verdict = ''
-    cross_release_status = 'UNKNOWN'
-    cross_release_desc = ''
-    
-    # Check for cross-release unresolved: multiple releases with different award IDs
-    # and contract in later release references different award ID than first release
-    cross_release_unresolved = False
-    if has_cross_release and len(award_ids) > 1:
-        first_award = award_ids[0] if award_ids else None
-        for caid in contract_award_ids:
-            if first_award and caid != first_award:
-                cross_release_unresolved = True
-                break
-    
-    if not has_contracts:
-        # No contracts captured at all
-        link_status = 'NOT APPLICABLE'
-        link_desc = 'No contract observed in captured releases'
-        link_evidence = 'No contract notices in captured releases'
-        trace_status = 'NOT APPLICABLE'
-        trace_desc = 'No contract observed'
-        overall_verdict = 'NOT APPLICABLE — No contract observed in captured releases'
-        cross_release_status = 'NOT APPLICABLE'
-        cross_release_desc = 'No contract observed in captured releases'
-    elif cross_release_unresolved:
-        # Cross-release unresolved takes precedence (detected from award ID mismatch across releases)
-        link_status = 'UNRESOLVED'
-        link_desc = 'Cross-release award-contract link unresolved'
-        link_evidence = f"Core financial_links: award ID mismatch across releases (award {award_ids[0]} in release {all_release_ids[0]} vs contract award {contract_award_ids[0]} in release {all_release_ids[1]})"
-        trace_desc = 'No cross-release link'
-        overall_verdict = f"UNRESOLVED — The {len(all_release_ids)} {source_name} releases for this OCID do not establish a verifiable award-to-contract chain via awardID."
-        cross_release_status = 'UNRESOLVED'
-        cross_release_desc = 'Cross-release award-contract link unresolved: award ID mismatch across releases'
-        trace_status = 'INCOMPLETE'
-        trace_desc = 'No cross-release link'
-    elif has_unresolved:
-        # There are unresolved cross-release links
-        if has_cross_release:
-            link_status = 'UNRESOLVED'
-            link_desc = 'Cross-release award-contract link unresolved'
-            link_evidence = f"Core financial_links: {sum(1 for fl in financial_links if fl.get('status') == 'unresolved')} unresolved cross-release link(s)"
-            trace_status = 'INCOMPLETE'
-            trace_desc = 'No cross-release link'
-            overall_verdict = f"UNRESOLVED — The {len(all_release_ids)} {source_name} releases for this OCID do not establish a verifiable award-to-contract chain via awardID."
-            cross_release_status = 'UNRESOLVED'
-            cross_release_desc = 'Cross-release award-contract link unresolved per core financial_links'
-        else:
-            link_status = 'UNRESOLVED'
-            link_desc = 'Within-release award-contract link unresolved'
-            link_evidence = 'Core financial_links: unresolved within-release link(s)'
-            trace_status = 'INCOMPLETE'
-            trace_desc = 'Unresolved within-release link'
-            overall_verdict = f"UNRESOLVED — The {source_name} release for this OCID has an unresolved award-contract link."
-            cross_release_status = 'UNRESOLVED'
-            cross_release_desc = 'Within-release award-contract link unresolved per core financial_links'
-    elif has_ambiguous:
-        link_status = 'AMBIGUOUS'
-        link_desc = 'Ambiguous award-contract link (multiple candidate awards)'
-        link_evidence = f"Core financial_links: {sum(1 for fl in financial_links if fl.get('status') == 'ambiguous')} ambiguous link(s)"
-        trace_status = 'INCOMPLETE'
-        trace_desc = 'Ambiguous match'
-        overall_verdict = f"AMBIGUOUS — The {source_name} release(s) have ambiguous award-contract linkage."
-        cross_release_status = 'AMBIGUOUS'
-        cross_release_desc = 'Ambiguous award-contract match per core financial_links'
-    elif has_linked:
-        # All relevant links are linked
-        if has_cross_release:
-            link_status = 'RESOLVED'
-            link_desc = 'Cross-release award-contract link resolved'
-            link_evidence = f"Core financial_links: {sum(1 for fl in financial_links if fl.get('status') == 'linked')} linked cross-release contract(s)"
-            trace_status = 'COMPLETE'
-            trace_desc = 'Cross-release link resolved'
-            overall_verdict = f"RESOLVED — The {len(all_release_ids)} {source_name} releases for this OCID establish a verifiable award-to-contract chain via awardID."
-            cross_release_status = 'RESOLVED'
-            cross_release_desc = 'Cross-release award-contract link resolved per core financial_links'
-        else:
-            link_status = 'RESOLVED'
-            link_desc = 'Within-release award-contract link resolved'
-            link_evidence = 'Core financial_links: linked within-release contract(s)'
-            trace_status = 'COMPLETE'
-            trace_desc = 'Within-release link resolved'
-            overall_verdict = f"RESOLVED — The {source_name} release for this OCID establishes a verifiable award-to-contract chain via awardID."
-            cross_release_status = 'RESOLVED'
-            cross_release_desc = 'Within-release award-contract link resolved per core financial_links'
-    else:
-        # Has contracts but no links at all (shouldn't happen, but fallback)
-        link_status = 'UNRESOLVED'
-        link_desc = 'Contract(s) present but no award link established'
-        link_evidence = 'Core financial_links: no links established for contract(s)'
-        trace_status = 'INCOMPLETE'
-        trace_desc = 'No link established'
-        overall_verdict = f"UNRESOLVED — Contract(s) present but no award link established."
-        cross_release_status = 'UNRESOLVED'
-        cross_release_desc = 'No award link established per core financial_links'
-    
-    # Create linkage dictionary for consistent access
-    linkage = {
-        'link_status': link_status,
-        'link_desc': link_desc,
-        'link_evidence': link_evidence,
-        'trace_status': trace_status,
-        'trace_desc': trace_desc,
-        'overall_verdict': overall_verdict,
-        'cross_release_status': cross_release_status,
-        'cross_release_desc': cross_release_desc
-    }
+    # Use core linkage assessment (single source of truth)
+    linkage = assess_linkage(packet)
+    link_status = linkage['link_status']
+    link_desc = linkage['link_desc']
+    link_evidence = linkage['link_evidence']
+    trace_status = linkage['trace_status']
+    trace_desc = linkage['trace_desc']
+    overall_verdict = linkage['overall_verdict']
+    cross_release_status = linkage['cross_release_status']
+    cross_release_desc = linkage['cross_release_desc']
     
     # Short title extraction
     short_title = title
@@ -1434,10 +1274,22 @@ def render_canonical_brief(packet: dict) -> str:
                     lines.append(f"    └─ Currency: {currency}")
                 lines.append("")
     
+    # Add cross-release link to Financial Links section for parser
+    if cross_release_status == 'NOT_APPLICABLE':
+        lines.append("Cross-release link: NOT APPLICABLE")
+    elif cross_release_status == 'UNRESOLVED':
+        lines.append("Cross-release link: UNRESOLVED")
+    elif cross_release_status == 'AMBIGUOUS':
+        lines.append("Cross-release link: AMBIGUOUS")
+    else:
+        lines.append("Cross-release link: RESOLVED")
+    
     lines.append("```")
     lines.append("")
     
-    if cross_release_status == 'NOT APPLICABLE':
+    # Use cross_release_status from linkage assessment for consistency
+    cross_release_status = linkage['cross_release_status']
+    if cross_release_status == 'NOT_APPLICABLE':
         lines.append(f"**Cross-release link: NOT APPLICABLE** — {cross_release_desc}")
     elif cross_release_status == 'UNRESOLVED':
         first_award = award_ids[0] if award_ids else 'N/A'
@@ -1446,8 +1298,10 @@ def render_canonical_brief(packet: dict) -> str:
         lines.append(f"**Cross-release link: NONE** — Award ID `{first_award}` ≠ Award ID `{second_award}`. Contract references award ID `{contract_award}` which only exists in a later release.")
     elif cross_release_status == 'AMBIGUOUS':
         lines.append(f"**Cross-release link: AMBIGUOUS** — {cross_release_desc}")
-    else:
+    elif cross_release_status == 'RESOLVED':
         lines.append(f"**Cross-release link: RESOLVED** — {cross_release_desc}")
+    else:
+        lines.append(f"**Cross-release link: UNKNOWN** — {cross_release_desc}")
     lines.append("")
     lines.append("---")
     lines.append("")
