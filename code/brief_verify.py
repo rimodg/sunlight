@@ -7,7 +7,96 @@ from dataclasses import dataclass
 from typing import Any, Optional
 
 from watch_identity import digest
-from linkage_assessment import assess_linkage
+from linkage_assessment import assess_linkage, ASSESSMENT_VERSION, FINANCIAL_COVERAGE_VERSION
+
+
+# Mapping of new linkage assessment enum values to expected text for brief verification
+LINK_STATUS_TO_EXPECTED = {
+    'FULLY_LINKED': 'resolved',
+    'PARTIALLY_LINKED': 'unresolved',
+    'UNRESOLVED': 'unresolved',
+    'AMBIGUOUS': 'unresolved',
+    'NO_CONTRACT_OBSERVED': 'not applicable',
+    'NO_AWARD_OBSERVED': 'not applicable',
+    'UNASSESSABLE': 'unresolved',
+    # Legacy values for backward compatibility
+    'RESOLVED': 'resolved',
+    'NOT_APPLICABLE': 'not applicable',
+    # Display format values (with spaces) - map to same expected values
+    'FULLY_LINKED': 'resolved',
+    'PARTIALLY_LINKED': 'unresolved',
+    'NOT APPLICABLE': 'not applicable',
+}
+
+# Display mapping for brief rendering - human-readable values for the brief text
+LINK_STATUS_TO_DISPLAY = {
+    'FULLY_LINKED': 'FULLY LINKED',
+    'PARTIALLY_LINKED': 'PARTIALLY LINKED',
+    'UNRESOLVED': 'UNRESOLVED',
+    'AMBIGUOUS': 'AMBIGUOUS',
+    'NO_CONTRACT_OBSERVED': 'NOT APPLICABLE',
+    'NO_AWARD_OBSERVED': 'NOT APPLICABLE',
+    'UNASSESSABLE': 'UNASSESSABLE',
+    # Legacy values for backward compatibility
+    'RESOLVED': 'RESOLVED',
+    'NOT_APPLICABLE': 'NOT APPLICABLE',
+}
+
+CROSS_RELEASE_STATUS_TO_EXPECTED = {
+    'RESOLVED': 'resolved',
+    'UNRESOLVED': 'unresolved',
+    'AMBIGUOUS': 'unresolved',
+    'NOT_APPLICABLE': 'not applicable',
+}
+
+CROSS_RELEASE_STATUS_TO_DISPLAY = {
+    'RESOLVED': 'RESOLVED',
+    'UNRESOLVED': 'UNRESOLVED',
+    'AMBIGUOUS': 'AMBIGUOUS',
+    'NOT_APPLICABLE': 'NOT APPLICABLE',
+}
+
+TRACE_STATUS_TO_EXPECTED = {
+    'COMPLETE': 'complete',
+    'INCOMPLETE': 'incomplete',
+    'NOT_APPLICABLE': 'not applicable',
+}
+
+TRACE_STATUS_TO_DISPLAY = {
+    'COMPLETE': 'COMPLETE',
+    'INCOMPLETE': 'INCOMPLETE',
+    'NOT_APPLICABLE': 'NOT APPLICABLE',
+}
+
+
+def _link_status_to_expected(link_status: str) -> str:
+    """Map link_status enum to expected text for brief verification."""
+    return LINK_STATUS_TO_EXPECTED.get(link_status, 'unresolved')
+
+
+def _link_status_to_display(link_status: str) -> str:
+    """Map link_status enum to display text for brief rendering."""
+    return LINK_STATUS_TO_DISPLAY.get(link_status, link_status)
+
+
+def _cross_release_status_to_expected(cross_release_status: str) -> str:
+    """Map cross_release_status enum to expected text for brief verification."""
+    return CROSS_RELEASE_STATUS_TO_EXPECTED.get(cross_release_status, 'unresolved')
+
+
+def _cross_release_status_to_display(cross_release_status: str) -> str:
+    """Map cross_release_status enum to display text for brief rendering."""
+    return CROSS_RELEASE_STATUS_TO_DISPLAY.get(cross_release_status, cross_release_status)
+
+
+def _trace_status_to_expected(trace_status: str) -> str:
+    """Map trace_status enum to expected text for brief verification."""
+    return TRACE_STATUS_TO_EXPECTED.get(trace_status, 'incomplete')
+
+
+def _trace_status_to_display(trace_status: str) -> str:
+    """Map trace_status enum to display text for brief rendering."""
+    return TRACE_STATUS_TO_DISPLAY.get(trace_status, trace_status)
 
 
 @dataclass
@@ -65,11 +154,19 @@ def parse_brief(brief_text: str) -> list[Claim]:
                     evidence = parts[3]
                     confidence = parts[4]
                     
+                    # Extract just the status part (before em dash or full text if no em dash)
+                    if '—' in finding:
+                        status_part = finding.split('—')[0].strip()
+                    else:
+                        status_part = finding.strip()
+                    # Remove markdown bold formatting
+                    status_part = status_part.replace('**', '').strip()
+                    
                     claim = Claim(
                         claim_id=next_claim_id(),
                         subject=dimension,
                         claim_type='verified_result',
-                        value=finding,
+                        value=status_part,
                         evidence_ref=evidence,
                         field_path='',
                         support_level=confidence.lower().split()[0] if confidence else 'unknown'
@@ -299,6 +396,31 @@ def verify_claims_against_evidence(claims: list[Claim], case_packet: dict) -> Ve
     )
 
 
+def _normalize_to_raw_enum(value: str) -> str:
+    """Normalize a claim value to raw enum format (uppercase, underscores)."""
+    # Handle display format (spaces) -> raw enum (underscores)
+    # Strip markdown bold/italic formatting
+    stripped = value.replace('**', '').replace('*', '')
+    # Handle display format (spaces) -> raw enum (underscores)
+    normalized = stripped.upper().replace(' ', '_')
+    # Handle known mappings
+    mappings = {
+        'FULLY_LINKED': 'FULLY_LINKED',
+        'PARTIALLY_LINKED': 'PARTIALLY_LINKED',
+
+        'NO_CONTRACT_OBSERVED': 'NO_CONTRACT_OBSERVED',
+        'NO_AWARD_OBSERVED': 'NO_AWARD_OBSERVED',
+        'FULLY_LINKED': 'FULLY_LINKED',
+        'PARTIALLY_LINKED': 'PARTIALLY_LINKED',
+        'UNRESOLVED': 'UNRESOLVED',
+        'AMBIGUOUS': 'AMBIGUOUS',
+
+        'NO_AWARD_OBSERVED': 'NO_AWARD_OBSERVED',
+        'UNASSESSABLE': 'UNASSESSABLE',
+    }
+    return mappings.get(normalized, normalized)
+
+
 def _verify_verified_result_claim(claim: Claim, case_packet: dict) -> bool:
     """Verify a claim from the Verified Result table."""
     subject = claim.subject.lower()
@@ -307,23 +429,16 @@ def _verify_verified_result_claim(claim: Claim, case_packet: dict) -> bool:
     if 'award-contract link' in subject or 'award contract link' in subject:
         # Use core linkage assessment (single source of truth)
         linkage = assess_linkage(case_packet)
-        link_status = linkage['link_status']
+        actual_link_status = linkage['link_status']
         
-        if linkage['link_status'] == 'NOT_APPLICABLE':
-            expected = 'not applicable'
-        elif linkage['link_status'] in ('UNRESOLVED', 'AMBIGUOUS'):
-            expected = 'unresolved'
-        elif linkage['link_status'] == 'RESOLVED':
-            expected = 'resolved'
-        elif linkage['link_status'] == 'UNRESOLVED':
-            expected = 'unresolved'
-        else:
-            expected = 'unresolved'
+        # Normalize claim value to raw enum format for direct comparison
+        claim_raw_enum = _normalize_to_raw_enum(claim.value)
         
-        # Normalize both expected and claim value for comparison (replace underscores with spaces)
-        claim_normalized = claim.value.lower().replace('_', ' ')
-        expected_normalized = expected.lower().replace('_', ' ')
-        return expected_normalized in claim_normalized
+        # Handle link_status specific mapping: display "NOT APPLICABLE" maps to NO_CONTRACT_OBSERVED
+        if claim_raw_enum == 'NOT_APPLICABLE':
+            claim_raw_enum = 'NO_CONTRACT_OBSERVED'
+        
+        return claim_raw_enum == actual_link_status
     
     elif 'currency' in subject:
         # Check for currency mismatch across releases
@@ -378,33 +493,42 @@ def _verify_verified_result_claim(claim: Claim, case_packet: dict) -> bool:
         return False
     
     elif 'competition' in subject:
+        # Check expected competition status based on procurement method
         for obs in case_packet.get('observations', []):
             record = obs.get('record', {})
             tender = record.get('tender', {})
             method = tender.get('procurementMethod', '').lower()
+            # Determine expected competition status based on procurement method and contract presence
+            has_contracts = any(obs.get('record', {}).get('contracts') for obs in case_packet.get('observations', []))
             if method == 'direct':
-                return 'not applicable' in value or 'direct' in value
+                expected = 'not applicable'
             elif method == 'selective':
-                return 'selective' in value
+                expected = 'selective' if has_contracts else 'not applicable'
             elif method == 'open':
-                return 'open' in value
+                expected = 'open' if has_contracts else 'not applicable'
+            else:
+                expected = 'not applicable'
+            # Check if claim value matches expected (case-insensitive, normalized with underscores)
+            expected_normalized = expected.upper().replace(' ', '_')
+            claim_normalized = value.upper().replace(' ', '_')
+            return expected_normalized == claim_normalized
         return False
     
     elif 'financial trace' in subject:
         # Use core linkage assessment (single source of truth)
         linkage = assess_linkage(case_packet)
-        link_status = linkage['link_status']
-        trace_status = linkage['trace_status']
         
-        if linkage['link_status'] == 'NOT_APPLICABLE':
+        if linkage['link_status'] == 'NO_CONTRACT_OBSERVED' or linkage['link_status'] == 'NOT_APPLICABLE':
             return 'not applicable' in value.lower() or 'no contract' in value.lower()
         
-        if linkage['link_status'] in ('UNRESOLVED', 'AMBIGUOUS'):
-            return 'incomplete' in value or 'unresolved' in value or 'ambiguous' in value
-        elif linkage['link_status'] == 'RESOLVED':
-            return 'complete' in value
-        else:
-            return 'incomplete' in value or 'unresolved' in value
+        actual_trace_status = linkage['trace_status']
+        
+        # Normalize claim value to raw enum format for direct comparison
+        claim_raw_enum = _normalize_to_raw_enum(claim.value)
+        actual_trace_raw = actual_trace_status
+        
+        # Direct comparison of trace status
+        return claim_raw_enum == actual_trace_raw
     
     return True
 
@@ -503,21 +627,11 @@ def _verify_financial_link_claim(claim: Claim, case_packet: dict) -> bool:
     elif claim.subject == 'cross_release_link':
         # Use core linkage assessment (single source of truth)
         linkage = assess_linkage(case_packet)
-        cross_release_status = linkage['cross_release_status']
+        actual_cross_release_status = linkage['cross_release_status']
         
-        if linkage['cross_release_status'] == 'NOT_APPLICABLE':
-            expected = 'not applicable'
-        elif linkage['cross_release_status'] in ('UNRESOLVED', 'AMBIGUOUS'):
-            expected = 'unresolved'
-        elif linkage['cross_release_status'] == 'RESOLVED':
-            expected = 'linked'  # resolved or linked within same release
-        else:
-            expected = 'unresolved'
-        
-        # Normalize both expected and claim value for comparison (replace underscores with spaces)
-        claim_normalized = claim.value.lower().replace('_', ' ')
-        expected_normalized = expected.lower().replace('_', ' ')
-        return expected_normalized in claim_normalized or 'resolved' in claim_normalized
+        # Normalize claim value to raw enum format for direct comparison
+        claim_raw_enum = _normalize_to_raw_enum(claim.value)
+        return claim_raw_enum == actual_cross_release_status
     elif claim.subject == 'payment':
         # Check if there are any payment transactions in the evidence
         for obs in case_packet.get('observations', []):
@@ -954,12 +1068,18 @@ def render_canonical_brief(packet: dict) -> str:
     # Use core linkage assessment (single source of truth)
     linkage = assess_linkage(packet)
     link_status = linkage['link_status']
+    link_status_display = _link_status_to_display(link_status)
+    link_status_expected = _link_status_to_expected(link_status)
     link_desc = linkage['link_desc']
     link_evidence = linkage['link_evidence']
     trace_status = linkage['trace_status']
+    trace_status_display = _trace_status_to_display(trace_status)
+    trace_status_expected = _trace_status_to_expected(trace_status)
     trace_desc = linkage['trace_desc']
     overall_verdict = linkage['overall_verdict']
     cross_release_status = linkage['cross_release_status']
+    cross_release_status_display = _cross_release_status_to_display(cross_release_status)
+    cross_release_status_expected = _cross_release_status_to_expected(cross_release_status)
     cross_release_desc = linkage['cross_release_desc']
     
     # Short title extraction
@@ -1093,7 +1213,7 @@ def render_canonical_brief(packet: dict) -> str:
     lines.append("|-----------|---------|----------|------------|")
     
     # Award-Contract Link
-    lines.append(f"| **Award-Contract Link** | **{link_status}** — {link_desc} | {link_evidence} | High |")
+    lines.append(f"| **Award-Contract Link** | **{link_status_display}** — {link_desc} | {link_evidence} | High |")
     
     # Currency Consistency
     currency_status = "MISMATCH" if currency_mismatch else "MATCH"
@@ -1135,7 +1255,7 @@ def render_canonical_brief(packet: dict) -> str:
     
     # Financial Trace
     trace_evidence = f"release_finance: {len(all_release_ids)} releases, {sum(1 for l in financial_links if l.get('status') == 'unresolved')} cross-release links"
-    lines.append(f"| **Financial Trace** | **{trace_status}** — {trace_desc} | {trace_evidence} | High |")
+    lines.append(f"| **Financial Trace** | **{trace_status_display}** — {trace_desc} | {trace_evidence} | High |")
     
     lines.append("")
     
@@ -1289,14 +1409,18 @@ def render_canonical_brief(packet: dict) -> str:
         lines.append("Cross-release link: UNRESOLVED")
     elif cross_release_status == 'AMBIGUOUS':
         lines.append("Cross-release link: AMBIGUOUS")
-    else:
+    elif cross_release_status == 'RESOLVED':
         lines.append("Cross-release link: RESOLVED")
+    else:
+        lines.append("Cross-release link: UNKNOWN")
     
     lines.append("```")
     lines.append("")
     
     # Use cross_release_status from linkage assessment for consistency
     cross_release_status = linkage['cross_release_status']
+    cross_release_status_display = _cross_release_status_to_display(cross_release_status)
+    cross_release_status_expected = _cross_release_status_to_expected(cross_release_status)
     if cross_release_status == 'NOT_APPLICABLE':
         lines.append(f"**Cross-release link: NOT APPLICABLE** — {cross_release_desc}")
     elif cross_release_status == 'UNRESOLVED':
@@ -1436,7 +1560,7 @@ def render_canonical_brief(packet: dict) -> str:
     lines.append("")
     lines.append("**Executive Summary:**  ")
     
-    if link_status in ('UNRESOLVED', 'AMBIGUOUS') or currency_mismatch:
+    if link_status in ('UNRESOLVED', 'AMBIGUOUS', 'PARTIALLY_LINKED') or currency_mismatch:
         lines.append(f"The award-to-contract chain for this {source_name} process **cannot be verified** across the {len(all_release_ids)} published releases. ")
         if len(award_ids) >= 2:
             lines.append(f"The award notice (Release {all_release_ids[0]}) contains Award ID `{award_ids[0]}` valued at {', '.join([f'{curr} {_format_amount_no_currency(award_amounts_by_currency.get(curr, 0))}' for curr in award_currencies])}. ")
@@ -1445,7 +1569,7 @@ def render_canonical_brief(packet: dict) -> str:
             lines.append(f"The award notice contains Award ID `{award_ids[0]}` valued at {', '.join([f'{curr} {_format_amount_no_currency(award_amounts_by_currency.get(curr, 0))}' for curr in award_currencies])}. ")
             lines.append(f"The contract notice contains a contract valued at {', '.join([f'{curr} {_format_amount_no_currency(contract_amounts_by_currency.get(curr, 0))}' for curr in contract_currencies])} with different currency. ")
         lines.append("The numeric values match but currencies differ, and the award IDs don't match across releases.")
-    elif link_status == 'NOT APPLICABLE':
+    elif link_status in ('NO_CONTRACT_OBSERVED', 'NOT_APPLICABLE'):
         lines.append(f"The award-to-contract chain for this {source_name} process **cannot be verified** — no contract observed in captured releases. ")
         lines.append(f"The award notice (Release {all_release_ids[0]}) contains Award ID `{award_ids[0]}` valued at {', '.join([f'{curr} {_format_amount_no_currency(award_amounts_by_currency.get(curr, 0))}' for curr in award_currencies])}. ")
         lines.append("No contract notice was captured for this procurement.")
@@ -1458,7 +1582,7 @@ def render_canonical_brief(packet: dict) -> str:
     lines.append("")
     
     lines.append("**Risk Indicators (not allegations):")
-    if link_status in ('UNRESOLVED', 'AMBIGUOUS'):
+    if link_status in ('UNRESOLVED', 'AMBIGUOUS', 'PARTIALLY_LINKED'):
         first_award = award_ids[0] if award_ids else 'N/A'
         second_award = award_ids[1] if len(award_ids) > 1 else (contract_award_ids[0] if contract_award_ids else 'N/A')
         lines.append(f"- ⚠️ **Cross-release link {link_status}:** Award ID `{first_award}` ≠ Award ID `{second_award}` — no verifiable chain")

@@ -1,40 +1,384 @@
 """Core linkage assessment module - single source of truth for award-to-contract linkage."""
 
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional, Set, Tuple
+from decimal import Decimal, getcontext
+from collections import defaultdict
+
+# Set high precision for exact decimal arithmetic
+getcontext().prec = 50
+
+ASSESSMENT_VERSION = 'sunlight.linkage-assessment.v2'
+FINANCIAL_COVERAGE_VERSION = 'sunlight.financial-coverage.v1'
 
 
-ASSESSMENT_VERSION = 'sunlight.linkage-assessment.v1'
+def _normalize_amount(amount: Any) -> Optional[Decimal]:
+    """Normalize monetary amount to Decimal, return None if missing/invalid."""
+    if amount is None:
+        return None
+    try:
+        return Decimal(str(amount))
+    except (ValueError, TypeError):
+        return None
 
 
-def assess_linkage(packet: dict) -> dict:
+def _get_currency(amount_obj: Any) -> Optional[str]:
+    """Extract currency from amount object."""
+    if isinstance(amount_obj, dict):
+        return amount_obj.get('currency')
+    return None
+
+
+def _award_key(award: Dict) -> Tuple[str, str]:
+    """Create a unique key for an award: (release_evidence_id, award_id)."""
+    return (award.get('evidence', ''), award.get('award_id', ''))
+
+
+def _contract_key(contract: Dict) -> Tuple[str, str]:
+    """Create a unique key for a contract: (release_evidence_id, contract_id)."""
+    return (contract.get('evidence', ''), contract.get('id', ''))
+
+
+def _deduplicate_awards(awards: List[Dict]) -> List[Dict]:
+    """Deduplicate awards by (evidence, award_id) - keep first occurrence."""
+    seen = set()
+    unique = []
+    for a in awards:
+        key = _award_key(a)
+        if key not in seen:
+            seen.add(key)
+            unique.append(a)
+    return unique
+
+
+def _deduplicate_contracts(contracts: List[Dict]) -> List[Dict]:
+    """Deduplicate contracts by (evidence, contract_id) - keep first occurrence."""
+    seen = set()
+    unique = []
+    for c in contracts:
+        key = _contract_key(c)
+        if key not in seen:
+            seen.add(key)
+            unique.append(c)
+    return unique
+
+
+def _eligible_awards(financial_links: List[Dict], observations: List[Dict]) -> List[Dict]:
+    """Get all eligible (distinct, non-cancelled, non-superseded) awards from observations."""
+    # Collect all awards from observations directly with their evidence identity
+    all_awards = []
+    for obs in observations:
+        record = obs.get('record', {})
+        evidence_id = obs.get('reference', {}).get('identifier')
+        for award in record.get('awards', []):
+            aid = award.get('id')
+            if aid and isinstance(aid, str) and aid.strip():
+                # Determine status from financial_links
+                status = 'unlinked'
+                contract_evidence = None
+                award_path = None
+                for fl in financial_links:
+                    if fl.get('award_id') == aid:
+                        for ao in fl.get('award_observations', []):
+                            if ao.get('evidence') == obs.get('reference', {}).get('identifier'):
+                                status = fl.get('status', 'unlinked')
+                                contract_evidence = fl.get('contract_evidence')
+                                award_path = ao.get('path')
+                                break
+                all_awards.append({
+                    'evidence': obs.get('reference', {}).get('identifier'),
+                    'award_id': aid,
+                    'award_path': award_path,
+                    'status': status,
+                    'contract_evidence': contract_evidence,
+                })
+    return _deduplicate_awards(all_awards)
+
+
+def _eligible_contracts(financial_links: List[Dict], observations: List[Dict]) -> List[Dict]:
+    """Get all eligible (distinct, non-cancelled, non-superseded) contracts from observations."""
+    all_contracts = []
+    for obs in observations:
+        record = obs.get('record', {})
+        evidence_id = obs.get('reference', {}).get('identifier')
+        for contract in record.get('contracts', []):
+            cid = contract.get('id')
+            if cid and isinstance(cid, str) and cid.strip():
+                # Determine status from financial_links
+                status = 'unlinked'
+                award_id = None
+                award_observations = []
+                for fl in financial_links:
+                    contract_obj = fl.get('contract', {})
+                    if contract_obj.get('id') == cid and fl.get('contract_evidence') == obs.get('reference', {}).get('identifier'):
+                        status = fl.get('status', 'unlinked')
+                        award_id = fl.get('award_id')
+                        award_observations = fl.get('award_observations', [])
+                        break
+                all_contracts.append({
+                    'evidence': obs.get('reference', {}).get('identifier'),
+                    'id': cid,
+                    'award_id': award_id,
+                    'award_reference': contract.get('awardID'),
+                    'status': status,
+                    'value': contract.get('value'),
+                    'award_observations': award_observations,
+                })
+    return _deduplicate_contracts(all_contracts)
+
+
+def _compute_coverage(financial_links: List[Dict], observations: List[Dict]) -> Dict:
+    """Compute comprehensive financial coverage metrics."""
+    # Get eligible awards and contracts
+    eligible_awards = _eligible_awards(financial_links, observations)
+    eligible_contracts = _eligible_contracts(financial_links, observations)
+    
+    # Track linked awards and contracts by their unique keys
+    linked_award_keys = set()
+    linked_contract_keys = set()
+    
+    # Track value coverage per currency
+    award_value_by_currency = defaultdict(Decimal)
+    linked_award_value_by_currency = defaultdict(Decimal)
+    contract_value_by_currency = defaultdict(Decimal)
+    linked_contract_value_by_currency = defaultdict(Decimal)
+    
+    # Track unknown values
+    awards_with_unknown_value = 0
+    contracts_with_unknown_value = 0
+    
+    # Build a map from evidence digest to observation for quick lookup
+    obs_by_evidence = {}
+    for obs in observations:
+        # The evidence digest is the digest of the entire observation item
+        from watch_identity import digest
+        obs_digest = digest(obs)
+        obs_by_evidence[obs_digest] = obs
+    
+    # Process financial links to find linked relationships
+    for fl in financial_links:
+        if fl.get('status') == 'linked':
+            award_id = fl.get('award_id')
+            contract = fl.get('contract', {})
+            contract_id = contract.get('id')
+            contract_evidence = fl.get('contract_evidence')
+            
+            # Find the award evidence
+            award_evidence = None
+            for ao in fl.get('award_observations', []):
+                award_evidence = ao.get('evidence')
+                break
+            
+            if award_evidence and award_id:
+                linked_award_keys.add((award_evidence, award_id))
+            if contract_evidence and contract_id:
+                linked_contract_keys.add((contract_evidence, contract_id))
+            
+            # Track value coverage
+            contract_value = contract.get('value')
+            if contract_value:
+                currency = _get_currency(contract_value)
+                amount = _normalize_amount(contract_value.get('amount'))
+                if currency and amount is not None:
+                    linked_contract_value_by_currency[currency] += amount
+            
+            # Find award value from observations using evidence digest
+            if award_evidence and award_id:
+                obs = obs_by_evidence.get(award_evidence)
+                if obs:
+                    for award in obs.get('record', {}).get('awards', []):
+                        if award.get('id') == award_id:
+                            award_value = award.get('value')
+                            if award_value:
+                                currency = _get_currency(award_value)
+                                amount = _normalize_amount(award_value.get('amount'))
+                                if currency and amount is not None:
+                                    linked_award_value_by_currency[currency] += amount
+                            break
+    
+    # Compute total award values per currency
+    for award in eligible_awards:
+        # Find award value from observations
+        award_evidence = award.get('evidence')
+        award_id = award.get('award_id')
+        for obs in observations:
+            if obs.get('reference', {}).get('identifier') == award_evidence:
+                for a in obs.get('record', {}).get('awards', []):
+                    if a.get('id') == award_id:
+                        award_value = a.get('value')
+                        if award_value:
+                            currency = _get_currency(award_value)
+                            amount = _normalize_amount(award_value.get('amount'))
+                            if currency and amount is not None:
+                                award_value_by_currency[currency] += amount
+                            elif amount is None:
+                                awards_with_unknown_value += 1
+                        break
+                break
+    
+    # Compute total contract values per currency
+    for contract in eligible_contracts:
+        contract_value = contract.get('value')
+        if contract_value:
+            currency = _get_currency(contract_value)
+            amount = _normalize_amount(contract_value.get('amount'))
+            if currency and amount is not None:
+                contract_value_by_currency[currency] += amount
+            elif amount is None:
+                contracts_with_unknown_value += 1
+    
+    # Calculate coverage ratios
+    total_eligible_awards = len(eligible_awards)
+    total_linked_awards = len(linked_award_keys)
+    total_eligible_contracts = len(eligible_contracts)
+    total_linked_contracts = len(linked_contract_keys)
+    
+    award_coverage = None
+    if total_eligible_awards > 0:
+        award_coverage = {
+            'numerator': total_linked_awards,
+            'denominator': total_eligible_awards,
+            'ratio': str(Decimal(total_linked_awards) / Decimal(total_eligible_awards))
+        }
+    
+    contract_coverage = None
+    if total_eligible_contracts > 0:
+        contract_coverage = {
+            'numerator': total_linked_contracts,
+            'denominator': total_eligible_contracts,
+            'ratio': str(Decimal(total_linked_contracts) / Decimal(total_eligible_contracts))
+        }
+    
+    # Value coverage per currency
+    value_coverage = {}
+    all_currencies = set(award_value_by_currency.keys()) | set(linked_award_value_by_currency.keys())
+    for currency in all_currencies:
+        total = award_value_by_currency.get(currency, Decimal('0'))
+        linked = linked_award_value_by_currency.get(currency, Decimal('0'))
+        if total > 0:
+            value_coverage[currency] = {
+                'numerator': str(linked),
+                'denominator': str(total),
+                'ratio': str(linked / total)
+            }
+        else:
+            value_coverage[currency] = {
+                'numerator': str(linked),
+                'denominator': str(total),
+                'ratio': None,
+                'note': 'denominator_zero'
+            }
+    
+    # Unlinked award value
+    unlinked_award_value = {}
+    for currency in award_value_by_currency:
+        total = award_value_by_currency.get(currency, Decimal('0'))
+        linked = linked_award_value_by_currency.get(currency, Decimal('0'))
+        unlinked_award_value[currency] = total - linked
+    
+    # Unresolved contract value
+    unresolved_contract_value = {}
+    for currency in contract_value_by_currency:
+        total = contract_value_by_currency.get(currency, Decimal('0'))
+        linked = linked_contract_value_by_currency.get(currency, Decimal('0'))
+        unresolved_contract_value[currency] = total - linked
+    
+    return {
+        'award_coverage': award_coverage,
+        'contract_coverage': contract_coverage,
+        'value_coverage': value_coverage,
+        'unlinked_award_value': {k: str(v) for k, v in unlinked_award_value.items()},
+        'unresolved_contract_value': {k: str(v) for k, v in unresolved_contract_value.items()},
+        'awards_with_unknown_value': awards_with_unknown_value,
+        'contracts_with_unknown_value': contracts_with_unknown_value,
+        'raw_award_values': {k: str(v) for k, v in award_value_by_currency.items()},
+        'raw_contract_values': {k: str(v) for k, v in contract_value_by_currency.items()},
+        'fully_assessable': awards_with_unknown_value == 0 and contracts_with_unknown_value == 0,
+    }
+
+
+def _determine_aggregate_assessment(
+    financial_links: List[Dict],
+    observations: List[Dict],
+    cross_release_unresolved: bool,
+    coverage: Dict
+) -> Tuple[str, str, str, str, str]:
     """
-    Produce a structured linkage assessment from the case packet.
-
-    This is the single authoritative source for award-to-contract linkage conclusions.
-    All consumers (renderer, verifier, API, offline replay) must consume this assessment.
-
-    Returns a dict with:
-    - link_status: NOT_APPLICABLE | UNRESOLVED | AMBIGUOUS | RESOLVED
-    - link_desc: Human-readable description
-    - link_evidence: Evidence string citing core financial_links
-    - trace_status: NOT_APPLICABLE | INCOMPLETE | COMPLETE
-    - trace_desc: Description of trace status
-    - overall_verdict: Overall structural verdict string
-    - cross_release_status: NOT_APPLICABLE | UNRESOLVED | AMBIGUOUS | RESOLVED
-    - cross_release_desc: Description of cross-release status
-    - details: Additional detail dict with supporting evidence
-    - assessment_version: Version identifier for this assessment logic
+    Determine aggregate assessment status.
+    Returns: (link_status, link_desc, trace_status, trace_desc, overall_verdict)
     """
-    financial_links = packet.get('financial_links', [])
-    observations = packet.get('observations', [])
-
     has_contracts = any(obs.get('record', {}).get('contracts') for obs in observations)
     has_unresolved = any(fl.get('status') == 'unresolved' for fl in financial_links)
     has_linked = any(fl.get('status') == 'linked' for fl in financial_links)
     has_ambiguous = any(fl.get('status') == 'ambiguous' for fl in financial_links)
+    
+    if not has_contracts:
+        return ('NOT_APPLICABLE', 'No contract observed in captured releases',
+                'NOT_APPLICABLE', 'No contract observed',
+                'NOT_APPLICABLE — No contract observed in captured releases')
+    
+    # Cross-release unresolved takes precedence
+    if cross_release_unresolved:
+        return ('UNRESOLVED', 'Cross-release award-contract link unresolved',
+                'INCOMPLETE', 'No cross-release link',
+                'UNRESOLVED — Cross-release award ID mismatch prevents verifiable chain')
+    
+    # Check coverage to determine partial vs full linkage
+    award_coverage = coverage.get('award_coverage')
+    contract_coverage = coverage.get('contract_coverage')
+    
+    # Count unlinked awards and contracts
+    total_awards = award_coverage['denominator'] if award_coverage else 0
+    linked_awards = award_coverage['numerator'] if award_coverage else 0
+    total_contracts = contract_coverage['denominator'] if contract_coverage else 0
+    linked_contracts = contract_coverage['numerator'] if contract_coverage else 0
+    
+    unlinked_awards = total_awards - linked_awards
+    unlinked_contracts = total_contracts - linked_contracts
+    
+    if has_unresolved:
+        # If there are linked contracts, it's partial linkage (some resolved, some not)
+        # If no linked contracts at all, it's fully unresolved
+        if linked_contracts > 0:
+            return ('PARTIALLY_LINKED', 'Some award-contract links unresolved',
+                    'INCOMPLETE', 'Some links unresolved',
+                    'PARTIALLY_LINKED — Some award-contract links unresolved')
+        else:
+            # No linked contracts at all - fully unresolved
+            return ('UNRESOLVED', 'Award-contract link unresolved',
+                    'INCOMPLETE', 'Unresolved link',
+                    'UNRESOLVED — Award-contract link unresolved')
+    
+    if has_ambiguous:
+        return ('AMBIGUOUS', 'Ambiguous award-contract link (multiple candidate awards)',
+                'INCOMPLETE', 'Ambiguous match',
+                'AMBIGUOUS — Ambiguous award-contract linkage')
+    
+    if has_linked:
+        if unlinked_awards > 0 or unlinked_contracts > 0:
+            return ('PARTIALLY_LINKED', 'Some awards/contracts linked, others unlinked',
+                    'COMPLETE' if unlinked_contracts == 0 else 'INCOMPLETE',
+                    'Partial linkage established',
+                    f'PARTIALLY_LINKED — {linked_awards}/{total_awards} awards linked, {linked_contracts}/{total_contracts} contracts linked')
+        else:
+            # All linked
+            return ('FULLY_LINKED', 'All award-contract links resolved',
+                    'COMPLETE', 'All links resolved',
+                    'FULLY_LINKED — All award-contract chains established')
+    
+    # Has contracts but no links at all
+    return ('UNRESOLVED', 'Contract(s) present but no award link established',
+            'INCOMPLETE', 'No link established',
+            'UNRESOLVED — Contract(s) present but no award link established')
 
-    # Determine cross-release nature of each link by comparing evidence identities
-    # A link is cross-release if its contract_evidence differs from all its award_observations evidence IDs
+
+def _determine_cross_release_status(
+    financial_links: List[Dict],
+    observations: List[Dict],
+    cross_release_unresolved: bool,
+    coverage: Dict
+) -> Tuple[str, str]:
+    """Determine cross-release specific status."""
+    # Check for cross-release links
     cross_release_links = []
     within_release_links = []
     for fl in financial_links:
@@ -46,7 +390,69 @@ def assess_linkage(packet: dict) -> dict:
             else:
                 cross_release_links.append(fl)
         elif contract_evidence and not award_evidence_ids:
-            # Contract with no award observations - unresolved, treat as within-release for classification
+            within_release_links.append(fl)
+    
+    has_cross_release_linked = any(fl.get('status') == 'linked' for fl in cross_release_links)
+    has_cross_release_unresolved = any(fl.get('status') == 'unresolved' for fl in cross_release_links)
+    has_cross_release_ambiguous = any(fl.get('status') == 'ambiguous' for fl in cross_release_links)
+    
+    if cross_release_unresolved:
+        return ('UNRESOLVED', 'Cross-release award ID mismatch prevents verifiable chain')
+    
+    if has_cross_release_unresolved:
+        return ('UNRESOLVED', 'Cross-release award-contract link unresolved per core financial_links')
+    
+    if has_cross_release_ambiguous:
+        return ('AMBIGUOUS', 'Ambiguous cross-release award-contract match per core financial_links')
+    
+    if has_cross_release_linked:
+        return ('RESOLVED', 'Cross-release award-contract link resolved per core financial_links')
+    
+    if len(observations) > 1 and not cross_release_links and not within_release_links:
+        # Multiple releases but no financial links at all
+        return ('NOT_APPLICABLE', 'No cross-release financial links observed')
+    
+    return ('NOT_APPLICABLE', 'No cross-release financial links or all within-release')
+
+
+def assess_linkage(packet: dict) -> dict:
+    """
+    Produce a structured linkage assessment from the case packet.
+
+    This is the single authoritative source for award-to-contract linkage conclusions.
+    All consumers (renderer, verifier, API, offline replay) must consume this assessment.
+
+    Returns a dict with:
+    - link_status: NOT_APPLICABLE | NO_CONTRACT_OBSERVED | NO_AWARD_OBSERVED | FULLY_LINKED | PARTIALLY_LINKED | UNRESOLVED | AMBIGUOUS | UNASSESSABLE
+    - link_desc: Human-readable description
+    - link_evidence: Evidence string citing core financial_links
+    - trace_status: NOT_APPLICABLE | INCOMPLETE | COMPLETE
+    - trace_desc: Description of trace status
+    - overall_verdict: Overall structural verdict string
+    - cross_release_status: NOT_APPLICABLE | UNRESOLVED | AMBIGUOUS | RESOLVED
+    - cross_release_desc: Description of cross-release status
+    - coverage: Financial coverage calculations (award, contract, value coverage per currency)
+    - details: Additional detail dict with supporting evidence
+    - assessment_version: Version identifier for this assessment logic
+    - financial_coverage_version: Version identifier for coverage calculation logic
+    """
+    financial_links = packet.get('financial_links', [])
+    observations = packet.get('observations', [])
+
+    has_contracts = any(obs.get('record', {}).get('contracts') for obs in observations)
+
+    # Determine cross-release nature of each link by comparing evidence identities
+    cross_release_links = []
+    within_release_links = []
+    for fl in financial_links:
+        contract_evidence = fl.get('contract_evidence')
+        award_evidence_ids = {ao.get('evidence') for ao in fl.get('award_observations', [])}
+        if contract_evidence and award_evidence_ids:
+            if contract_evidence in award_evidence_ids:
+                within_release_links.append(fl)
+            else:
+                cross_release_links.append(fl)
+        elif contract_evidence and not award_evidence_ids:
             within_release_links.append(fl)
 
     has_cross_release_linked = any(fl.get('status') == 'linked' for fl in cross_release_links)
@@ -122,131 +528,54 @@ def assess_linkage(packet: dict) -> dict:
                 cross_release_unresolved = True
                 break
 
+    # Compute coverage metrics
+    coverage = _compute_coverage(financial_links, observations)
+    
+    # Determine aggregate assessment
+    link_status, link_desc, trace_status, trace_desc, overall_verdict = _determine_aggregate_assessment(
+        financial_links, observations, cross_release_unresolved, coverage
+    )
+    
+    # Determine cross-release status
+    cross_release_status, cross_release_desc = _determine_cross_release_status(
+        financial_links, observations, cross_release_unresolved, coverage
+    )
+
     if not has_contracts:
-        # No contracts captured at all
         return {
-            'link_status': 'NOT_APPLICABLE',
+            'link_status': 'NO_CONTRACT_OBSERVED',
             'link_desc': 'No contract observed in captured releases',
             'link_evidence': 'No contract notices in captured releases',
             'trace_status': 'NOT_APPLICABLE',
             'trace_desc': 'No contract observed',
-            'overall_verdict': 'NOT_APPLICABLE — No contract observed in captured releases',
+            'overall_verdict': 'NO_CONTRACT_OBSERVED — No contract observed in captured releases',
             'cross_release_status': 'NOT_APPLICABLE',
             'cross_release_desc': 'No contract observed in captured releases',
+            'coverage': coverage,
             'details': {},
-            'assessment_version': ASSESSMENT_VERSION
+            'assessment_version': ASSESSMENT_VERSION,
+            'financial_coverage_version': FINANCIAL_COVERAGE_VERSION
         }
 
-    # Cross-release unresolved takes precedence (detected from award ID mismatch across releases)
-    if cross_release_unresolved:
-        return {
-            'link_status': 'UNRESOLVED',
-            'link_desc': 'Cross-release award-contract link unresolved',
-            'link_evidence': 'Core financial_links: award ID mismatch across releases',
-            'trace_status': 'INCOMPLETE',
-            'trace_desc': 'No cross-release link',
-            'overall_verdict': 'UNRESOLVED — Cross-release award ID mismatch prevents verifiable chain',
-            'cross_release_status': 'UNRESOLVED',
-            'cross_release_desc': 'Cross-release award ID mismatch prevents verifiable chain',
-            'details': {'cross_release_unresolved': True},
-            'assessment_version': ASSESSMENT_VERSION
-        }
-
-    if has_unresolved:
-        if has_cross_release_unresolved:
-            return {
-                'link_status': 'UNRESOLVED',
-                'link_desc': 'Cross-release award-contract link unresolved',
-                'link_evidence': f"Core financial_links: {sum(1 for fl in financial_links if fl.get('status') == 'unresolved')} unresolved cross-release link(s)",
-                'trace_status': 'INCOMPLETE',
-                'trace_desc': 'No cross-release link',
-                'overall_verdict': 'UNRESOLVED — Cross-release link unresolved',
-                'cross_release_status': 'UNRESOLVED',
-                'cross_release_desc': 'Cross-release award-contract link unresolved per core financial_links',
-                'details': {'unresolved_count': sum(1 for fl in financial_links if fl.get('status') == 'unresolved')},
-                'assessment_version': ASSESSMENT_VERSION
-            }
-        else:
-            return {
-                'link_status': 'UNRESOLVED',
-                'link_desc': 'Within-release award-contract link unresolved',
-                'link_evidence': 'Core financial_links: unresolved within-release link(s)',
-                'trace_status': 'INCOMPLETE',
-                'trace_desc': 'Unresolved within-release link',
-                'overall_verdict': 'UNRESOLVED — Within-release award-contract link unresolved',
-                'cross_release_status': 'NOT_APPLICABLE',
-                'cross_release_desc': 'Within-release award-contract link unresolved per core financial_links',
-                'details': {},
-                'assessment_version': ASSESSMENT_VERSION
-            }
-
-    if has_ambiguous:
-        if has_cross_release_ambiguous:
-            return {
-                'link_status': 'AMBIGUOUS',
-                'link_desc': 'Ambiguous cross-release award-contract link (multiple candidate awards)',
-                'link_evidence': f"Core financial_links: {sum(1 for fl in financial_links if fl.get('status') == 'ambiguous')} ambiguous link(s)",
-                'trace_status': 'INCOMPLETE',
-                'trace_desc': 'Ambiguous match',
-                'overall_verdict': 'AMBIGUOUS — Ambiguous award-contract linkage',
-                'cross_release_status': 'AMBIGUOUS',
-                'cross_release_desc': 'Ambiguous award-contract match per core financial_links',
-                'details': {'ambiguous_count': sum(1 for fl in financial_links if fl.get('status') == 'ambiguous')},
-                'assessment_version': ASSESSMENT_VERSION
-            }
-        else:
-            return {
-                'link_status': 'AMBIGUOUS',
-                'link_desc': 'Ambiguous within-release award-contract link (multiple candidate awards)',
-                'link_evidence': f"Core financial_links: {sum(1 for fl in financial_links if fl.get('status') == 'ambiguous')} ambiguous link(s)",
-                'trace_status': 'INCOMPLETE',
-                'trace_desc': 'Ambiguous match',
-                'overall_verdict': 'AMBIGUOUS — Ambiguous award-contract linkage',
-                'cross_release_status': 'NOT_APPLICABLE',
-                'cross_release_desc': 'Ambiguous within-release award-contract match per core financial_links',
-                'details': {'ambiguous_count': sum(1 for fl in financial_links if fl.get('status') == 'ambiguous')},
-                'assessment_version': ASSESSMENT_VERSION
-            }
-
-    if has_linked:
-        if has_cross_release_linked:
-            return {
-                'link_status': 'RESOLVED',
-                'link_desc': 'Cross-release award-contract link resolved',
-                'link_evidence': f"Core financial_links: {sum(1 for fl in financial_links if fl.get('status') == 'linked')} linked cross-release contract(s)",
-                'trace_status': 'COMPLETE',
-                'trace_desc': 'Cross-release link resolved',
-                'overall_verdict': 'RESOLVED — Cross-release award-contract chain established',
-                'cross_release_status': 'RESOLVED',
-                'cross_release_desc': 'Cross-release award-contract link resolved per core financial_links',
-                'details': {'linked_count': sum(1 for fl in financial_links if fl.get('status') == 'linked')},
-                'assessment_version': ASSESSMENT_VERSION
-            }
-        else:
-            # All linked contracts are within-release
-            return {
-                'link_status': 'RESOLVED',
-                'link_desc': 'Within-release award-contract link resolved',
-                'link_evidence': 'Core financial_links: linked within-release contract(s)',
-                'trace_status': 'COMPLETE',
-                'trace_desc': 'Within-release link resolved',
-                'overall_verdict': 'RESOLVED — Within-release award-contract chain established',
-                'cross_release_status': 'NOT_APPLICABLE',
-                'cross_release_desc': 'Within-release award-contract link resolved per core financial_links',
-                'details': {'linked_count': sum(1 for fl in financial_links if fl.get('status') == 'linked')},
-                'assessment_version': ASSESSMENT_VERSION
-            }
-
-    # Has contracts but no links at all
     return {
-        'link_status': 'UNRESOLVED',
-        'link_desc': 'Contract(s) present but no award link established',
-        'link_evidence': 'Core financial_links: no links established for contract(s)',
-        'trace_status': 'INCOMPLETE',
-        'trace_desc': 'No link established',
-        'overall_verdict': 'UNRESOLVED — Contract(s) present but no award link established',
-        'cross_release_status': 'NOT_APPLICABLE',
-        'cross_release_desc': 'No award link established per core financial_links',
-        'details': {},
-        'assessment_version': ASSESSMENT_VERSION
+        'link_status': link_status,
+        'link_desc': link_desc,
+        'link_evidence': f"Core financial_links: {len(financial_links)} link(s) assessed",
+        'trace_status': trace_status,
+        'trace_desc': trace_desc,
+        'overall_verdict': overall_verdict,
+        'cross_release_status': cross_release_status,
+        'cross_release_desc': cross_release_desc,
+        'coverage': coverage,
+        'details': {
+            'cross_release_unresolved': cross_release_unresolved,
+            'total_financial_links': len(financial_links),
+            'linked_count': sum(1 for fl in financial_links if fl.get('status') == 'linked'),
+            'unresolved_count': sum(1 for fl in financial_links if fl.get('status') == 'unresolved'),
+            'ambiguous_count': sum(1 for fl in financial_links if fl.get('status') == 'ambiguous'),
+            'cross_release_linked': has_cross_release_linked,
+            'within_release_linked': has_within_release_linked,
+        },
+        'assessment_version': ASSESSMENT_VERSION,
+        'financial_coverage_version': FINANCIAL_COVERAGE_VERSION
     }

@@ -632,13 +632,16 @@ def test_linkage_within_release_unrelated_update():
     packet = case_history([obs1, obs2])
     linkage = assess_linkage(packet)
     
-    # The link should be within-release RESOLVED, not cross-release
-    assert linkage['link_status'] == 'RESOLVED'
-    assert linkage['link_desc'] == 'Within-release award-contract link resolved'
+    # The link should be within-release FULLY_LINKED, not cross-release
+    assert linkage['link_status'] == 'FULLY_LINKED'
+    assert linkage['link_desc'] == 'All award-contract links resolved'
     assert linkage['cross_release_status'] == 'NOT_APPLICABLE'
-    assert 'Within-release' in linkage['cross_release_desc']
-    assert linkage['overall_verdict'] == 'RESOLVED — Within-release award-contract chain established'
-    assert linkage['assessment_version'] == 'sunlight.linkage-assessment.v1'
+    assert 'No cross-release financial links or all within-release' in linkage['cross_release_desc']
+    assert linkage['overall_verdict'] == 'FULLY_LINKED — All award-contract chains established'
+    assert linkage['assessment_version'] == 'sunlight.linkage-assessment.v2'
+    assert linkage['financial_coverage_version'] == 'sunlight.financial-coverage.v1'
+    assert 'award_coverage' in linkage['coverage']
+    assert linkage['coverage']['award_coverage']['ratio'] == '1'
 
 
 def test_linkage_cross_release_award_in_r1_contract_in_r2():
@@ -679,21 +682,26 @@ def test_linkage_cross_release_award_in_r1_contract_in_r2():
     packet = case_history([obs1, obs2])
     linkage = assess_linkage(packet)
     
-    # The link should be cross-release RESOLVED
-    assert linkage['link_status'] == 'RESOLVED'
-    assert linkage['link_desc'] == 'Cross-release award-contract link resolved'
+    # The link should be FULLY_LINKED with cross-release RESOLVED (valid cross-release link)
+    assert linkage['link_status'] == 'FULLY_LINKED'
     assert linkage['cross_release_status'] == 'RESOLVED'
     assert 'Cross-release' in linkage['cross_release_desc']
-    assert linkage['overall_verdict'] == 'RESOLVED — Cross-release award-contract chain established'
+    assert linkage['overall_verdict'] == 'FULLY_LINKED — All award-contract chains established'
+    assert linkage['assessment_version'] == 'sunlight.linkage-assessment.v2'
+    assert linkage['financial_coverage_version'] == 'sunlight.financial-coverage.v1'
+    assert 'award_coverage' in linkage['coverage']
+    assert linkage['coverage']['award_coverage']['ratio'] == '1'
 
 
 def test_linkage_cross_release_award_id_mismatch():
-    """Test: Award ID 1 in release 1, Award ID 2 in release 2, contract references ID 2 = RESOLVED within-release.
+    """Test: Award ID 1 in release 1, Award ID 2 in release 2, contract references ID 2.
     
     This tests the corrected behavior: different awards in different releases is normal
     for multi-award procurement. The contract in release 2 references award '2' which
     exists in release 2, so it's a valid within-release link. The different award in
-    release 1 does not create a mismatch.
+    release 1 remains unlinked (no contract references it).
+    
+    Expected: PARTIALLY_LINKED because award 1 has no linked contract.
     """
     from case_history import case_history, observation
     from linkage_assessment import assess_linkage
@@ -732,16 +740,18 @@ def test_linkage_cross_release_award_id_mismatch():
     packet = case_history([obs1, obs2])
     linkage = assess_linkage(packet)
     
-    # The link should be RESOLVED (within-release) - contract references award in its own release
-    assert linkage['link_status'] == 'RESOLVED'
-    assert linkage['link_desc'] == 'Within-release award-contract link resolved'
+    # The link should be PARTIALLY_LINKED - award 2 is linked, award 1 is unlinked
+    assert linkage['link_status'] == 'PARTIALLY_LINKED'
     assert linkage['cross_release_status'] == 'NOT_APPLICABLE'
-    assert 'Within-release' in linkage['cross_release_desc']
-    assert linkage['overall_verdict'] == 'RESOLVED — Within-release award-contract chain established'
+    assert 'Partial linkage established' in linkage['trace_desc']
+    assert '1/2 awards linked' in linkage['overall_verdict'] or 'linked, others unlinked' in linkage['overall_verdict']
+    assert linkage['assessment_version'] == 'sunlight.linkage-assessment.v2'
+    assert linkage['coverage']['award_coverage']['numerator'] == 1
+    assert linkage['coverage']['award_coverage']['denominator'] == 2
 
 
 def test_linkage_award_without_contract():
-    """Test: Award without any contract = NOT_APPLICABLE."""
+    """Test: Award without any contract = NO_CONTRACT_OBSERVED."""
     from case_history import case_history, observation
     from linkage_assessment import assess_linkage
     
@@ -763,9 +773,11 @@ def test_linkage_award_without_contract():
     packet = case_history([obs1])
     linkage = assess_linkage(packet)
     
-    assert linkage['link_status'] == 'NOT_APPLICABLE'
+    assert linkage['link_status'] == 'NO_CONTRACT_OBSERVED'
     assert linkage['cross_release_status'] == 'NOT_APPLICABLE'
     assert 'No contract observed' in linkage['link_desc']
+    assert linkage['assessment_version'] == 'sunlight.linkage-assessment.v2'
+    assert linkage['financial_coverage_version'] == 'sunlight.financial-coverage.v1'
 
 
 def test_linkage_later_matching_contract():
@@ -807,9 +819,11 @@ def test_linkage_later_matching_contract():
     packet = case_history([obs1, obs2])
     linkage = assess_linkage(packet)
     
-    assert linkage['link_status'] == 'RESOLVED'
-    assert linkage['link_desc'] == 'Cross-release award-contract link resolved'
+    assert linkage['link_status'] == 'FULLY_LINKED'
     assert linkage['cross_release_status'] == 'RESOLVED'
+    assert 'Cross-release' in linkage['cross_release_desc']
+    assert linkage['assessment_version'] == 'sunlight.linkage-assessment.v2'
+    assert linkage['coverage']['award_coverage']['ratio'] == '1'
 
 
 def test_linkage_earlier_knowledge_cutoff():
@@ -851,9 +865,10 @@ def test_linkage_earlier_knowledge_cutoff():
     packet = case_history([obs1, obs2], known_by='2026-01-15T12:00:00Z')
     linkage = assess_linkage(packet)
     
-    assert linkage['link_status'] == 'RESOLVED'
-    assert linkage['link_desc'] == 'Within-release award-contract link resolved'
+    assert linkage['link_status'] == 'FULLY_LINKED'
+    assert linkage['link_desc'] == 'All award-contract links resolved'
     assert linkage['cross_release_status'] == 'NOT_APPLICABLE'
+    assert linkage['assessment_version'] == 'sunlight.linkage-assessment.v2'
 
 
 def test_linkage_multiple_independent_awards_contracts():
@@ -888,9 +903,11 @@ def test_linkage_multiple_independent_awards_contracts():
     packet = case_history([obs1])
     linkage = assess_linkage(packet)
     
-    assert linkage['link_status'] == 'RESOLVED'
-    assert linkage['link_desc'] == 'Within-release award-contract link resolved'
+    assert linkage['link_status'] == 'FULLY_LINKED'
+    assert linkage['link_desc'] == 'All award-contract links resolved'
     assert linkage['details']['linked_count'] == 2
+    assert linkage['coverage']['award_coverage']['ratio'] == '1'
+    assert linkage['coverage']['contract_coverage']['ratio'] == '1'
 
 
 def test_linkage_ambiguous_relationship():

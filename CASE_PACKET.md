@@ -26,13 +26,13 @@
 
 | Dimension | Finding | Evidence | Confidence |
 |-----------|---------|----------|------------|
-| **Award-Contract Link** | **RESOLVED** — Within-release award-contract link resolved | Core financial_links: linked within-release contract(s) | High |
+| **Award-Contract Link** | **PARTIALLY LINKED** — Some awards/contracts linked, others unlinked | Core financial_links: 1 link(s) assessed | High |
 | **Currency Consistency** | **MISMATCH** — Award in GBP 669,612, Contract in EUR 669,612 | Release 1 award.value.currency=GBP; Release 2 contract.value.currency=EUR | High |
 | **Procurement Method** | **DIRECT AWARD** — Single supplier, intellectual property exemption (PA23 Sch.5) | tender.procurementMethod=direct; rationale=2023/54 | High |
 | **Competition** | **NOT APPLICABLE** — Direct award, no competition expected | procurementMethod=direct, 1 tenderer implied | High |
-| **Financial Trace** | **COMPLETE** — Within-release link resolved | release_finance: 2 releases, 0 cross-release links | High |
+| **Financial Trace** | **COMPLETE** — Partial linkage established | release_finance: 2 releases, 0 cross-release links | High |
 
-**Overall Structural Verdict:** RESOLVED — Within-release award-contract chain established
+**Overall Structural Verdict:** PARTIALLY_LINKED — 1/2 awards linked, 1/1 contracts linked
 
 ---
 
@@ -73,7 +73,7 @@ Release 2 (Contract Notice): 111036-2026
 Cross-release link: NOT APPLICABLE
 ```
 
-**Cross-release link: NOT APPLICABLE** — Within-release award-contract link resolved per core financial_links
+**Cross-release link: NOT APPLICABLE** — No cross-release financial links or all within-release
 
 ---
 
@@ -154,6 +154,7 @@ The contract notice (Release 111036-2026) contains a different Award ID `2` and 
 The numeric values match but currencies differ, and the award IDs don't match across releases.
 
 **Risk Indicators (not allegations):
+- ⚠️ **Cross-release link PARTIALLY_LINKED:** Award ID `1` ≠ Award ID `2` — no verifiable chain
 - ⚠️ **Currency MISMATCH:** Award GBP 669,612 vs Contract EUR 669,612 — same numeric value, different currency
 - ✅ **Direct award properly justified:** 2023/54 exemption documented
 - ⚠️ **Foreign supplier:** MRC Holland (Netherlands) — jurisdiction mismatch indicator

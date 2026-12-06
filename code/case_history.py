@@ -211,6 +211,7 @@ def offline_bundle(packet, brief: str | None = None):
             }
             evidence_manifest_digest = digest(evidence_manifest)
             
+            from linkage_assessment import FINANCIAL_COVERAGE_VERSION
             receipt = {
                 'receipt_schema': 'sunlight.institutional-receipt.v1',
                 'receipt_version': '1.0',
@@ -218,6 +219,7 @@ def offline_bundle(packet, brief: str | None = None):
                 'case_version': packet_with_assessment.get('schema', 'sunlight.case-history.v1').split('.')[-1],
                 'renderer_version': RENDERER_VERSION,
                 'assessment_version': ASSESSMENT_VERSION,
+                'financial_coverage_version': FINANCIAL_COVERAGE_VERSION,
                 'packet_sha256': checksum,
                 'assessment_sha256': assessment_digest,
                 'brief_sha256': brief_digest,
@@ -362,7 +364,8 @@ if __name__ == '__main__':
                     if not assessment_version:
                         print('ERROR: brief_verification.json missing assessment_version')
                         exit(1)
-                    if assessment_version != 'sunlight.linkage-assessment.v1':
+                    supported_assessment_versions = {'sunlight.linkage-assessment.v1', 'sunlight.linkage-assessment.v2'}
+                    if assessment_version not in supported_assessment_versions:
                         print(f'ERROR: unsupported assessment_version: {assessment_version}')
                         exit(1)
                     print(f'Assessment version verified: {assessment_version}')
@@ -426,7 +429,18 @@ if __name__ == '__main__':
                         exit(1)
                     print(f'Evidence manifest digest verified: {evidence_manifest_sha256}')
                     
-                    # 12. Verify verification level
+                    # 12. Verify financial coverage version
+                    financial_coverage_version = brief_verification.get('financial_coverage_version')
+                    if not financial_coverage_version:
+                        print('ERROR: brief_verification.json missing financial_coverage_version')
+                        exit(1)
+                    supported_coverage_versions = {'sunlight.financial-coverage.v1'}
+                    if financial_coverage_version not in supported_coverage_versions:
+                        print(f'ERROR: unsupported financial_coverage_version: {financial_coverage_version}')
+                        exit(1)
+                    print(f'Financial coverage version verified: {financial_coverage_version}')
+                    
+                    # 13. Verify verification level
                     verification_level = brief_verification.get('verification_level')
                     if not verification_level or verification_level != 'institutional':
                         print('ERROR: brief_verification.json missing or invalid verification_level')
