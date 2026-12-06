@@ -1006,6 +1006,16 @@ def render_canonical_brief(packet: dict) -> str:
     has_ambiguous = any(fl.get('status') == 'ambiguous' for fl in financial_links)
     has_cross_release = len(all_release_ids) > 1
     
+    # Initialize all linkage variables to default values
+    link_status = 'UNKNOWN'
+    link_desc = ''
+    link_evidence = ''
+    trace_status = 'UNKNOWN'
+    trace_desc = ''
+    overall_verdict = ''
+    cross_release_status = 'UNKNOWN'
+    cross_release_desc = ''
+    
     # Check for cross-release unresolved: multiple releases with different award IDs
     # and contract in later release references different award ID than first release
     cross_release_unresolved = False
@@ -1035,18 +1045,15 @@ def render_canonical_brief(packet: dict) -> str:
         overall_verdict = f"UNRESOLVED — The {len(all_release_ids)} {source_name} releases for this OCID do not establish a verifiable award-to-contract chain via awardID."
         cross_release_status = 'UNRESOLVED'
         cross_release_desc = 'Cross-release award-contract link unresolved: award ID mismatch across releases'
-        link_status = 'UNRESOLVED'
         trace_status = 'INCOMPLETE'
         trace_desc = 'No cross-release link'
-        overall_verdict = overall_verdict
-        cross_release_status = cross_release_status
-        cross_release_desc = cross_release_desc
     elif has_unresolved:
         # There are unresolved cross-release links
         if has_cross_release:
             link_status = 'UNRESOLVED'
             link_desc = 'Cross-release award-contract link unresolved'
             link_evidence = f"Core financial_links: {sum(1 for fl in financial_links if fl.get('status') == 'unresolved')} unresolved cross-release link(s)"
+            trace_status = 'INCOMPLETE'
             trace_desc = 'No cross-release link'
             overall_verdict = f"UNRESOLVED — The {len(all_release_ids)} {source_name} releases for this OCID do not establish a verifiable award-to-contract chain via awardID."
             cross_release_status = 'UNRESOLVED'
@@ -1055,6 +1062,7 @@ def render_canonical_brief(packet: dict) -> str:
             link_status = 'UNRESOLVED'
             link_desc = 'Within-release award-contract link unresolved'
             link_evidence = 'Core financial_links: unresolved within-release link(s)'
+            trace_status = 'INCOMPLETE'
             trace_desc = 'Unresolved within-release link'
             overall_verdict = f"UNRESOLVED — The {source_name} release for this OCID has an unresolved award-contract link."
             cross_release_status = 'UNRESOLVED'
@@ -1074,6 +1082,7 @@ def render_canonical_brief(packet: dict) -> str:
             link_status = 'RESOLVED'
             link_desc = 'Cross-release award-contract link resolved'
             link_evidence = f"Core financial_links: {sum(1 for fl in financial_links if fl.get('status') == 'linked')} linked cross-release contract(s)"
+            trace_status = 'COMPLETE'
             trace_desc = 'Cross-release link resolved'
             overall_verdict = f"RESOLVED — The {len(all_release_ids)} {source_name} releases for this OCID establish a verifiable award-to-contract chain via awardID."
             cross_release_status = 'RESOLVED'
@@ -1082,6 +1091,7 @@ def render_canonical_brief(packet: dict) -> str:
             link_status = 'RESOLVED'
             link_desc = 'Within-release award-contract link resolved'
             link_evidence = 'Core financial_links: linked within-release contract(s)'
+            trace_status = 'COMPLETE'
             trace_desc = 'Within-release link resolved'
             overall_verdict = f"RESOLVED — The {source_name} release for this OCID establishes a verifiable award-to-contract chain via awardID."
             cross_release_status = 'RESOLVED'
@@ -1097,14 +1107,17 @@ def render_canonical_brief(packet: dict) -> str:
         cross_release_status = 'UNRESOLVED'
         cross_release_desc = 'No award link established per core financial_links'
     
-    link_status = link_status
-    link_desc = link_desc
-    link_evidence = link_evidence
-    trace_status = trace_status
-    trace_desc = trace_desc
-    overall_verdict = overall_verdict
-    cross_release_status = cross_release_status
-    cross_release_desc = cross_release_desc
+    # Create linkage dictionary for consistent access
+    linkage = {
+        'link_status': link_status,
+        'link_desc': link_desc,
+        'link_evidence': link_evidence,
+        'trace_status': trace_status,
+        'trace_desc': trace_desc,
+        'overall_verdict': overall_verdict,
+        'cross_release_status': cross_release_status,
+        'cross_release_desc': cross_release_desc
+    }
     
     # Short title extraction
     short_title = title
@@ -1278,8 +1291,6 @@ def render_canonical_brief(packet: dict) -> str:
     lines.append(f"| **Competition** | **NOT APPLICABLE** — {comp_desc} | procurementMethod={procurement_method}, 1 tenderer implied | High |")
     
     # Financial Trace
-    trace_status = trace_status
-    trace_desc = trace_desc
     trace_evidence = f"release_finance: {len(all_release_ids)} releases, {sum(1 for l in financial_links if l.get('status') == 'unresolved')} cross-release links"
     lines.append(f"| **Financial Trace** | **{trace_status}** — {trace_desc} | {trace_evidence} | High |")
     
