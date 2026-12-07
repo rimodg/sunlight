@@ -146,6 +146,12 @@ def _institutional_verification_decision(
     if not invariants_passed:
         overall_valid = False
      
+    conditions.append({
+        'condition': 'evidence_in_scope',
+        'success': bool(observations),
+        'diagnostic': 'Evidence in scope' if observations else 'No evidence in the selected window',
+    })
+    overall_valid = overall_valid and bool(observations)
     inventory = coverage.get('observations') or {}
     identities_complete = all(inventory.get(k, {}).get('unidentified_count') == 0
                               for k in ('awards', 'contracts'))
