@@ -1,0 +1,12 @@
+id,owner,test,requirement
+OBS-01,economic_state.resolve_economic_state,test_missing_contract,Separate the 45 identified and 75 unidentified portions of 120 GBP
+OBS-02,economic_state.resolve_economic_state,test_repeated_position,Preserve two unidentified observations at the same index across releases
+OBS-03,economic_state.resolve_economic_state,test_missing_award,Preserve 85 GBP of unidentified awards independently of eligible value
+OBS-04,economic_state.resolve_economic_state,test_republication,Repeated publication increases gross observations only
+POP-01,linkage_assessment.assess_linkage,test_processing_loss,Reject removed award or contract identities before issuing a ZIP
+POP-02,case_history.offline_bundle,test_extra_and_duplicate,Reject injected identities and duplicate resolver output even in diagnostic mode
+TIME-01,case_history.case_history,test_future_recapture,Future captures cannot rewrite an earlier snapshot
+TIME-02,case_history.case_history,test_capture_conflict,Equal-time conflicting recaptures cannot choose a winner by input order
+TIME-03,brief_verify.render_canonical_brief,test_empty_cutoff,Explicitly report an empty evidence window
+REPORT-01,brief_verify.render_canonical_brief,test_correction,Do not infer identifier mismatch or currency conversion on correction
+ZIP-01,case_history.offline_bundle,test_distributed_review,Shipped code replays a genuine export and rejects a changed brief in isolation
