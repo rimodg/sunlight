@@ -84,9 +84,9 @@ Cross-release link: NOT APPLICABLE
 - **Explanation B (Error):** Release 2 incorrectly uses a different award ID. The contract should reference award ID `1` from Release 1.
 - **Explanation C (Separate Awards):** Two separate awards under same OCID (e.g., different lots). But both releases have single lot.
 
-**Currency Mismatch (GBP vs EUR):**
-- **Explanation A (Conversion):** Contract value converted at signing. But same numeric value (669,612) suggests no conversion applied.
-- **Explanation B (Error):** Currency field incorrectly set in contract notice.
+**Currency reconciliation**
+- Check the signed contract and any recorded exchange rate. Conversion is unconfirmed.
+- Check whether the publisher entered the currency correctly.
 - **Explanation C (Reporting):** Supplier MRC Holland is Netherlands-based; contract may be denominated in EUR.
 
 **Investigator Action:** 
@@ -155,7 +155,6 @@ The numeric values match but currencies differ, and the award IDs don't match ac
 
 **Risk Indicators (not allegations):
 - ⚠️ **Cross-release link PARTIALLY_LINKED:** Award ID `1` ≠ Award ID `2` — no verifiable chain
-- ⚠️ **Currency MISMATCH:** Award GBP 669,612 vs Contract EUR 669,612 — same numeric value, different currency
 - ✅ **Direct award properly justified:** 2023/54 exemption documented
 - ⚠️ **Foreign supplier:** MRC Holland (Netherlands) — jurisdiction mismatch indicator
 

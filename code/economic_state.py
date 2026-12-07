@@ -33,6 +33,7 @@ from monetary import (
     MonetaryStatus,
     NormalizedMonetary,
 )
+from financial_observation import inventory, reconcile
 from watch_identity import digest
 from watch_journal import utc
 from award_finance import release_finance
@@ -126,6 +127,8 @@ class EconomicState:
     publication_cutoff: Optional[str]
     knowledge_cutoff: Optional[str]
     
+    observation_inventory: Dict = field(default_factory=lambda: inventory({}, []))
+
     # Current economic entities
     awards: Dict[EconomicIdentity, EconomicEntity] = field(default_factory=dict)
     contracts: Dict[EconomicIdentity, EconomicEntity] = field(default_factory=dict)
@@ -333,7 +336,8 @@ def resolve_economic_state(
     publisher_ns = scope[0] if scope else ''
     procurement_ocid = scope[1] if scope else ''
     
-    # Collect all awards and contracts from all observations
+    source_inventory = inventory(timeline, versions)
+    # Only declared economic identities enter the resolver.
     all_awards = []
     all_contracts = []
     
@@ -348,6 +352,8 @@ def resolve_economic_state(
         
         # Process awards from this observation
         for i, award in enumerate(record.get('awards', [])):
+            if not isinstance(award, dict):
+                continue
             aid = award.get('id')
             if not (isinstance(aid, str) and aid.strip()):
                 continue
@@ -371,6 +377,8 @@ def resolve_economic_state(
         
         # Process contracts from this observation
         for i, contract in enumerate(record.get('contracts', [])):
+            if not isinstance(contract, dict):
+                continue
             cid = contract.get('id')
             explicit_status = 'status' in contract
             status = contract.get('status', 'active')
@@ -378,41 +386,22 @@ def resolve_economic_state(
             norm_value = normalize_monetary(value_obj) if value_obj else None
             award_ref = contract.get('awardID')
             
-            if isinstance(cid, str) and cid.strip():
-                # Contract with valid identifier - track for economic identity resolution
-                all_contracts.append({
-                    'ocid': ocid,
-                    'contract_id': cid,
-                    'contract_path': f'/contracts/{i}',
-                    'status': status,
-                    'explicit_status': explicit_status,
-                    'evidence': evidence_id,
-                    'evidence_date': evidence_date,
-                    'evidence_digest': evidence_digest,
-                    'value': norm_value,
-                    'award_reference': award_ref,
-                    'original_record': contract,
-                    'has_valid_id': True,
-                })
-            else:
-                # Contract with missing/invalid identifier - track as unidentified observation
-                # Generate a synthetic occurrence identity for tracking
-                synthetic_id = f"__unidentified_{i}__"
-                all_contracts.append({
-                    'ocid': ocid,
-                    'contract_id': synthetic_id,
-                    'contract_path': f'/contracts/{i}',
-                    'status': status,
-                    'explicit_status': explicit_status,
-                    'evidence': evidence_id,
-                    'evidence_date': evidence_date,
-                    'evidence_digest': evidence_digest,
-                    'value': norm_value,
-                    'award_reference': award_ref,
-                    'original_record': contract,
-                    'has_valid_id': False,
-                })
-    
+            if not isinstance(cid, str) or not cid.strip():
+                continue
+            all_contracts.append({
+                'ocid': ocid,
+                'contract_id': cid,
+                'contract_path': f'/contracts/{i}',
+                'status': status,
+                'explicit_status': explicit_status,
+                'evidence': evidence_id,
+                'evidence_date': evidence_date,
+                'evidence_digest': evidence_digest,
+                'value': norm_value,
+                'award_reference': award_ref,
+                'original_record': contract,
+            })
+
     # Deduplicate to current state (latest explicit status, then latest date)
     # Also detect within-release ambiguities
     unique_awards, ambiguous_awards = _deduplicate_entities(all_awards, _award_key)
@@ -446,13 +435,7 @@ def resolve_economic_state(
         award_entities[identity] = entity
     
     contract_entities = {}
-    # Track unidentified contracts separately for monetary totals
-    unidentified_contracts = []
     for c in unique_contracts:
-        # Skip contracts without valid identifiers for economic entity resolution
-        if not c.get('has_valid_id', True):
-            unidentified_contracts.append(c)
-            continue
         # Check eligibility: not cancelled or superseded
         is_eligible = c['status'] not in ('cancelled', 'superseded')
         if not is_eligible:
@@ -470,7 +453,7 @@ def resolve_economic_state(
         contract_entities[identity] = entity
     
     # Filter unique_contracts to only those with valid IDs for economic processing
-    eligible_contracts = [c for c in unique_contracts if c.get('has_valid_id', True) and c['status'] not in ('cancelled', 'superseded')]
+    eligible_contracts = [c for c in unique_contracts if c['status'] not in ('cancelled', 'superseded')]
     
     # Build financial relationships
     # First, find which awards are referenced by which contracts
@@ -488,8 +471,7 @@ def resolve_economic_state(
     # Track ambiguous contract IDs (only for those with valid IDs)
     ambiguous_contract_ids = set()
     for c in ambiguous_contracts:
-        if c.get('has_valid_id', True):
-            ambiguous_contract_ids.add((c['ocid'], c['contract_id']))
+        ambiguous_contract_ids.add((c['ocid'], c['contract_id']))
     
     # Determine relationship status for each contract
     validated_rels = []
@@ -654,26 +636,6 @@ def resolve_economic_state(
             # Unknown monetary value - track separately
             contract_unknown_count += 1
     
-    # Add unidentified contracts (missing identifiers) to observed totals
-    # These contribute to observed totals but cannot be linked
-    for c in unidentified_contracts:
-        if c['value'] and c['value'].has_known_amount() and c['value'].has_known_currency():
-            curr = c['value'].currency
-            if curr not in contract_partitions_accum:
-                contract_partitions_accum[curr] = {
-                    'currency': curr,
-                    'eligible_value': Decimal('0'),
-                    'linked_value': Decimal('0'),
-                    'unlinked_unresolved_value': Decimal('0'),
-                    'unknown_count': 0
-                }
-            part = contract_partitions_accum[curr]
-            part['eligible_value'] += c['value'].amount
-            # Unidentified contracts cannot be linked
-            part['unlinked_unresolved_value'] += c['value'].amount
-        elif c['value'] and (not c['value'].has_known_amount() or not c['value'].has_known_currency()):
-            contract_unknown_count += 1
-    
     # Always create a separate UNKNOWN partition for unknown monetary values
     # This preserves the distinction between known and unknown monetary populations
     if award_unknown_count > 0:
@@ -716,8 +678,9 @@ def resolve_economic_state(
         )
     
     # Verify accounting invariants
-    invariant_errors = []
-    invariants_passed = True
+    invariant_errors = reconcile(source_inventory, 'awards', unique_awards, award_entities, timeline)
+    invariant_errors += reconcile(source_inventory, 'contracts', unique_contracts, contract_entities, timeline)
+    invariants_passed = not invariant_errors
     
     # Partition invariants
     linked_award_ids = {r.award.identity for r in validated_rels}
@@ -824,8 +787,8 @@ def resolve_economic_state(
             obs = timeline[key]
             release_award_ids = []
             for award in obs.get('record', {}).get('awards', []):
-                aid = award.get('id')
-                if aid:
+                aid = award.get('id') if isinstance(award, dict) else None
+                if isinstance(aid, str) and aid:
                     release_award_ids.append(aid)
             if release_award_ids:
                 award_ids_by_release.append(set(release_award_ids))
@@ -848,8 +811,8 @@ def resolve_economic_state(
             obs = timeline[key]
             release_award_ids = award_ids_by_release[obs_idx]
             for contract in obs.get('record', {}).get('contracts', []):
-                aid = contract.get('awardID')
-                if aid and aid in award_id_to_releases:
+                aid = contract.get('awardID') if isinstance(contract, dict) else None
+                if isinstance(aid, str) and aid and aid in award_id_to_releases:
                     # Check if this award ID exists in the contract's own release
                     if obs_idx not in award_id_to_releases[aid]:
                         # Award ID exists in other release(s) but not in this contract's release
@@ -880,8 +843,8 @@ def resolve_economic_state(
         for key in versions:
             obs = timeline[key]
             for contract in obs.get('record', {}).get('contracts', []):
-                aid = contract.get('awardID')
-                if aid:
+                aid = contract.get('awardID') if isinstance(contract, dict) else None
+                if isinstance(aid, str) and aid:
                     contract_award_ids.append(aid)
         
         if not cross_release_unresolved:
@@ -900,6 +863,7 @@ def resolve_economic_state(
         procurement_ocid=procurement_ocid,
         publication_cutoff=published_by,
         knowledge_cutoff=known_by,
+        observation_inventory=source_inventory,
         awards=award_entities,
         contracts=contract_entities,
         validated_relationships=validated_rels,
@@ -954,8 +918,11 @@ def economic_state_to_linkage_assessment(state: EconomicState) -> Dict:
             'award_observations': [],
         })
     
+    observations = state.observation_inventory
+    missing_ids = any(observations[group]['unidentified_count'] for group in ('awards', 'contracts'))
     # Build coverage dict in expected format
     coverage = {
+        'observations': observations,
         'award_coverage': state.award_coverage,
         'contract_coverage': state.contract_coverage,
         'value_coverage': state.value_coverage,
@@ -978,6 +945,7 @@ def economic_state_to_linkage_assessment(state: EconomicState) -> Dict:
             for curr, part in state.contract_partitions.items()
         },
         'fully_assessable': (
+            bool(state.evidence_observations) and not missing_ids and state.invariants_passed and
             sum(p.unknown_count for p in state.award_partitions.values()) == 0 and
             sum(p.unknown_count for p in state.contract_partitions.values()) == 0
         ),
@@ -1022,7 +990,13 @@ def economic_state_to_linkage_assessment(state: EconomicState) -> Dict:
     unlinked_awards = total_awards - linked_awards
     unlinked_contracts = total_contracts - linked_contracts
     
-    if not has_contracts:
+    if not state.invariants_passed or missing_ids:
+        link_status = 'PARTIALLY_LINKED' if has_linked and state.invariants_passed else 'UNRESOLVED'
+        link_desc = 'Unidentified financial observations' if state.invariants_passed else 'Accounting integrity failure'
+        trace_status = 'INCOMPLETE'
+        trace_desc = link_desc
+        overall_verdict = f'{link_status} — {link_desc}'
+    elif not has_contracts:
         link_status = 'NO_CONTRACT_OBSERVED'
         link_desc = 'No contract observed in captured releases'
         trace_status = 'NOT_APPLICABLE'
@@ -1056,11 +1030,11 @@ def economic_state_to_linkage_assessment(state: EconomicState) -> Dict:
             overall_verdict = f'PARTIALLY_LINKED — {linked_awards}/{total_awards} awards linked, {linked_contracts}/{total_contracts} contracts linked'
         else:
             if currency_mismatch:
-                link_status = 'PARTIALLY_LINKED'
+                link_status = 'FULLY_LINKED'
                 link_desc = 'All award-contract links resolved but currency mismatch'
                 trace_status = 'INCOMPLETE'
                 trace_desc = 'Currency mismatch in linked relationships'
-                overall_verdict = 'PARTIALLY_LINKED — All award-contract chains established but currency mismatch prevents full financial reconciliation'
+                overall_verdict = 'FULLY_LINKED — All award-contract chains established but currency mismatch prevents full financial reconciliation'
             else:
                 link_status = 'FULLY_LINKED'
                 link_desc = 'All award-contract links resolved'

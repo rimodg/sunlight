@@ -146,6 +146,16 @@ def _institutional_verification_decision(
     if not invariants_passed:
         overall_valid = False
      
+    inventory = coverage.get('observations') or {}
+    identities_complete = all(inventory.get(k, {}).get('unidentified_count') == 0
+                              for k in ('awards', 'contracts'))
+    conditions.append({
+        'condition': 'observation_identity_complete',
+        'success': identities_complete,
+        'diagnostic': 'All records identified' if identities_complete else 'Unidentified financial observations',
+    })
+    overall_valid = overall_valid and identities_complete
+
     # 5. Verify that cancelled entities do not contribute to active linked populations
     cancelled_keys = set()
     linked_keys = set()

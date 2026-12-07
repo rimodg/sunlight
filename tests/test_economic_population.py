@@ -633,7 +633,7 @@ def test_invalid_population_assessment_rejected_at_export():
         # Offline verification should reject
         result = subprocess.run([
             sys.executable, 'code/case_history.py', str(bundle_path), '--institutional'
-        ], capture_output=True, text=True, cwd='/Users/rimodg/Documents/Codex/2026-11-27/so-i-have-a-list-i/work/sunlight')
+        ], capture_output=True, text=True, cwd=Path(__file__).resolve().parents[1])
         
         assert result.returncode != 0, 'Should reject invalid population assessment'
         # The verification should fail - check stderr for error message

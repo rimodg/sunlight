@@ -1,3 +1,4 @@
+from pathlib import Path
 from copy import deepcopy
 import pytest
 import sys
@@ -1023,7 +1024,7 @@ def test_verifier_rejects_tampered_checksum():
         for mode in [[], ['--require-brief'], ['--institutional']]:
             result = subprocess.run(
                 [PYTHON_EXE, 'code/case_history.py', str(tampered_path)] + mode,
-                capture_output=True, text=True, cwd='/Users/rimodg/Documents/Codex/2026-11-27/so-i-have-a-list-i/work/sunlight'
+                capture_output=True, text=True, cwd=Path(__file__).resolve().parents[1]
             )
             assert result.returncode != 0, f'Mode {mode} should reject tampered checksum'
             assert 'case.sha256 mismatch' in result.stdout
@@ -1083,7 +1084,7 @@ def test_verifier_rejects_modified_receipt_digests():
         # Institutional mode should reject tampered brief digest
         result = subprocess.run(
             [PYTHON_EXE, 'code/case_history.py', str(tampered_path), '--institutional'],
-            capture_output=True, text=True, cwd='/Users/rimodg/Documents/Codex/2026-11-27/so-i-have-a-list-i/work/sunlight'
+            capture_output=True, text=True, cwd=Path(__file__).resolve().parents[1]
         )
         assert result.returncode != 0, 'Institutional mode should reject tampered brief digest'
         assert 'brief_sha256 mismatch' in result.stdout
@@ -1143,7 +1144,7 @@ def test_verifier_rejects_unsupported_renderer_version():
         # Institutional mode should reject unsupported renderer version
         result = subprocess.run(
             [PYTHON_EXE, 'code/case_history.py', str(tampered_path), '--institutional'],
-            capture_output=True, text=True, cwd='/Users/rimodg/Documents/Codex/2026-11-27/so-i-have-a-list-i/work/sunlight'
+            capture_output=True, text=True, cwd=Path(__file__).resolve().parents[1]
         )
         assert result.returncode != 0, 'Institutional mode should reject unsupported renderer version'
         assert 'unsupported renderer_version' in result.stdout
@@ -1198,7 +1199,7 @@ def test_verifier_rejects_missing_receipt():
         # Institutional mode should reject missing brief_verification.json
         result = subprocess.run(
             [PYTHON_EXE, 'code/case_history.py', str(tampered_path), '--institutional'],
-            capture_output=True, text=True, cwd='/Users/rimodg/Documents/Codex/2026-11-27/so-i-have-a-list-i/work/sunlight'
+            capture_output=True, text=True, cwd=Path(__file__).resolve().parents[1]
         )
         assert result.returncode != 0, 'Institutional mode should reject missing brief_verification.json'
         assert 'brief_verification.json' in result.stdout
@@ -1255,7 +1256,7 @@ def test_verifier_rejects_altered_brief():
         # Institutional mode should reject altered brief
         result = subprocess.run(
             [PYTHON_EXE, 'code/case_history.py', str(tampered_path), '--institutional'],
-            capture_output=True, text=True, cwd='/Users/rimodg/Documents/Codex/2026-11-27/so-i-have-a-list-i/work/sunlight'
+            capture_output=True, text=True, cwd=Path(__file__).resolve().parents[1]
         )
         assert result.returncode != 0, 'Institutional mode should reject altered brief'
         assert 'canonical rendering' in result.stdout or 'receipt-to-brief' in result.stdout
@@ -1293,7 +1294,7 @@ def test_legacy_bare_case_json_still_works():
     # Legacy bare case.json should work without any flags
     result = subprocess.run(
         [PYTHON_EXE, 'code/case_history.py', case_path],
-        capture_output=True, text=True, cwd='/Users/rimodg/Documents/Codex/2026-11-27/so-i-have-a-list-i/work/sunlight'
+        capture_output=True, text=True, cwd=Path(__file__).resolve().parents[1]
     )
     assert result.returncode == 0, 'Legacy bare case.json should work'
     # Should print just the digest
@@ -1302,7 +1303,7 @@ def test_legacy_bare_case_json_still_works():
     # Legacy bare case.json with --require-brief should fail (not supported)
     result = subprocess.run(
         [PYTHON_EXE, 'code/case_history.py', case_path, '--require-brief'],
-        capture_output=True, text=True, cwd='/Users/rimodg/Documents/Codex/2026-11-27/so-i-have-a-list-i/work/sunlight'
+        capture_output=True, text=True, cwd=Path(__file__).resolve().parents[1]
     )
     assert result.returncode != 0, 'Bare case.json with --require-brief should fail'
     assert 'not supported for institutional review' in result.stderr
@@ -2349,7 +2350,7 @@ def test_failure_injection_cancelled_entities_in_linked():
         
         result = subprocess.run([
             sys.executable, 'code/case_history.py', str(bundle_path), '--institutional'
-        ], capture_output=True, text=True, cwd='/Users/rimodg/Documents/Codex/2026-11-27/so-i-have-a-list-i/work/sunlight')
+        ], capture_output=True, text=True, cwd=Path(__file__).resolve().parents[1])
         
         assert result.returncode == 0, 'Legitimate cancellation should pass offline verification'
         assert 'All institutional verification checks passed' in result.stdout
@@ -2413,7 +2414,7 @@ def test_failure_injection_inconsistent_assessment_digest():
         
         result = subprocess.run([
             sys.executable, 'code/case_history.py', str(tampered_bundle_path), '--institutional'
-        ], capture_output=True, text=True, cwd='/Users/rimodg/Documents/Codex/2026-11-27/so-i-have-a-list-i/work/sunlight')
+        ], capture_output=True, text=True, cwd=Path(__file__).resolve().parents[1])
         
         assert result.returncode != 0, 'Should reject inconsistent assessment digest'
         assert 'assessment_sha256 mismatch' in result.stdout
@@ -2476,7 +2477,7 @@ def test_failure_injection_unsupported_assessment_version():
         
         result = subprocess.run([
             sys.executable, 'code/case_history.py', str(tampered_bundle_path), '--institutional'
-        ], capture_output=True, text=True, cwd='/Users/rimodg/Documents/Codex/2026-11-27/so-i-have-a-list-i/work/sunlight')
+        ], capture_output=True, text=True, cwd=Path(__file__).resolve().parents[1])
         
         assert result.returncode != 0, 'Should reject unsupported assessment version'
         assert 'unsupported assessment_version' in result.stdout
@@ -2530,7 +2531,7 @@ def test_failure_injection_duplicate_award_ids_ambiguous():
         
         result = subprocess.run([
             sys.executable, 'code/case_history.py', str(bundle_path), '--institutional'
-        ], capture_output=True, text=True, cwd='/Users/rimodg/Documents/Codex/2026-11-27/so-i-have-a-list-i/work/sunlight')
+        ], capture_output=True, text=True, cwd=Path(__file__).resolve().parents[1])
         
         # Ambiguous is a valid data quality finding, not an accounting failure
         # Institutional verification should pass (invariants hold)

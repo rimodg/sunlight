@@ -955,6 +955,25 @@ def render_canonical_brief(packet: dict) -> str:
     observations = packet.get('observations', [])
     financial_links = packet.get('financial_links', [])
     
+    if not observations:
+        return "# Evidence review\n\nNo evidence was available within the selected cutoffs.\n"
+    linkage = assess_linkage(packet)
+    inventory = linkage['coverage']['observations']
+    if any(inventory[k]['unidentified_count'] for k in ('awards', 'contracts')):
+        lines = ["# Evidence review — incomplete identification", "",
+                 "Some records lack identifiers. Unique obligations cannot be fully determined.",
+                 "The following figures count observations, including any repeated publications.", ""]
+        for group in ('awards', 'contracts'):
+            view = inventory[group]
+            lines.append(f"## {group.title()} — {view['unidentified_count']} unidentified")
+            for currency, values in view['currencies'].items():
+                lines.append(f"- Observed {currency} {values['gross']}, identified {currency} "
+                             f"{values['identified']}, unidentified {currency} {values['unidentified']}")
+            for row in view['occurrences']:
+                if row['id'] is None:
+                    lines.append(f"- Missing identifier at {row['path']} in evidence {row['evidence']}")
+        return '\n'.join(lines) + '\n'
+
     # Extract data from all observations
     obs_data = [_extract_observation_data(obs) for obs in observations]
     
@@ -1112,7 +1131,7 @@ def render_canonical_brief(packet: dict) -> str:
         currency_mismatch = True
     
     # Use core linkage assessment (single source of truth)
-    linkage = assess_linkage(packet)
+    award_ids = list(dict.fromkeys(award_ids))
     link_status = linkage['link_status']
     link_status_display = _link_status_to_display(link_status)
     link_status_expected = _link_status_to_expected(link_status)
@@ -1564,23 +1583,9 @@ def render_canonical_brief(packet: dict) -> str:
         lines.append("")
     
     if currency_mismatch:
-        # Use actual amounts from the data
-        award_amt_str = ', '.join([f"{curr} {_format_amount_no_currency(award_amounts_by_currency.get(curr, 0))}" for curr in award_currencies])
-        contract_amt_str = ', '.join([f"{curr} {_format_amount_no_currency(contract_amounts_by_currency.get(curr, 0))}" for curr in contract_currencies])
-        # Check if numeric values are the same (suggests no conversion)
-        same_numeric = False
-        if len(award_currencies) == 1 and len(contract_currencies) == 1:
-            award_amt = award_amounts_by_currency.get(award_currencies[0], 0)
-            contract_amt = contract_amounts_by_currency.get(contract_currencies[0], 0)
-            if award_amt == contract_amt:
-                same_numeric = True
-        
-        lines.append(f"**Currency Mismatch ({', '.join(award_currencies)} vs {', '.join(contract_currencies)}):**")
-        if same_numeric:
-            lines.append(f"- **Explanation A (Conversion):** Contract value converted at signing. But same numeric value ({_format_amount_no_currency(award_amounts_by_currency.get(award_currencies[0], 0))}) suggests no conversion applied.")
-        else:
-            lines.append(f"- **Explanation A (Conversion):** Contract value converted at signing. Values differ ({award_amt_str} vs {contract_amt_str}).")
-        lines.append("- **Explanation B (Error):** Currency field incorrectly set in contract notice.")
+        lines.append("**Currency reconciliation**")
+        lines.append("- Check the signed contract and any recorded exchange rate. Conversion is unconfirmed.")
+        lines.append("- Check whether the publisher entered the currency correctly.")
         supplier_country = supplier.get('country', '')
         if supplier_country:
             lines.append(f"- **Explanation C (Reporting):** Supplier {supplier.get('name', 'unknown')} is {supplier_country}-based; contract may be denominated in {', '.join(contract_currencies)}.")
@@ -1589,7 +1594,9 @@ def render_canonical_brief(packet: dict) -> str:
         lines.append("")
     
     lines.append("**Investigator Action:** ")
-    if buyer.get('name'):
+    if len(award_ids) <= 1:
+        lines.append(f"1. Check award references with {buyer.get('name') or 'the buyer'} against the signed contract")
+    elif buyer.get('name'):
         lines.append(f"1. Contact {buyer['name']} to clarify award ID change between releases")
     else:
         lines.append("1. Contact buyer to clarify award ID change between releases")
@@ -1672,7 +1679,9 @@ def render_canonical_brief(packet: dict) -> str:
     lines.append("")
     lines.append("**Executive Summary:**  ")
     
-    if link_status in ('UNRESOLVED', 'AMBIGUOUS', 'PARTIALLY_LINKED') or currency_mismatch:
+    if link_status == 'FULLY_LINKED' and trace_status == 'INCOMPLETE':
+        lines.append(f"{linkage['link_desc']}. {trace_desc}.")
+    elif link_status in ('UNRESOLVED', 'AMBIGUOUS', 'PARTIALLY_LINKED') or currency_mismatch:
         lines.append(f"The award-to-contract chain for this {source_name} process **cannot be verified** across the {len(all_release_ids)} published releases. ")
         if len(award_ids) >= 2:
             lines.append(f"The award notice (Release {all_release_ids[0]}) contains Award ID `{award_ids[0]}` valued at {', '.join([f'{curr} {_format_amount_no_currency(award_amounts_by_currency.get(curr, 0))}' for curr in award_currencies])}. ")
@@ -1708,20 +1717,11 @@ def render_canonical_brief(packet: dict) -> str:
         first_award = award_ids[0] if award_ids else 'N/A'
         second_award = award_ids[1] if len(award_ids) > 1 else (contract_award_ids[0] if contract_award_ids else 'N/A')
         lines.append(f"- ⚠️ **Cross-release link {link_status}:** Award ID `{first_award}` ≠ Award ID `{second_award}` — no verifiable chain")
-    if currency_mismatch:
-        award_curr_str = ', '.join([f"{curr} {_format_amount_no_currency(award_amounts_by_currency.get(curr, 0))}" for curr in award_currencies])
-        contract_curr_str = ', '.join([f"{curr} {_format_amount_no_currency(contract_amounts_by_currency.get(curr, 0))}" for curr in contract_currencies])
-        # Check if numeric values are the same (only when single currency each)
-        same_numeric = False
-        if len(award_currencies) == 1 and len(contract_currencies) == 1:
-            award_amt = award_amounts_by_currency.get(award_currencies[0], 0)
-            contract_amt = contract_amounts_by_currency.get(contract_currencies[0], 0)
-            if award_amt == contract_amt:
-                same_numeric = True
-        if same_numeric:
-            lines.append(f"- ⚠️ **Currency MISMATCH:** Award {award_curr_str} vs Contract {contract_curr_str} — same numeric value, different currency")
-        else:
-            lines.append(f"- ⚠️ **Currency MISMATCH:** Award {award_curr_str} vs Contract {contract_curr_str} — different numeric values and different currencies")
+    for pair in currency_comparisons:
+        if pair['status'] == 'DIFFERENT_CURRENCY':
+            lines.append(f"- **Currency MISMATCH** — Award {pair['award_currency']} "
+                         f"{pair['award_amount'] or 'unknown'} vs contract {pair['contract_currency']} "
+                         f"{pair['contract_amount'] or 'unknown'}. Financial equivalence is unconfirmed.")
     if procurement_method.lower() == 'direct' and legal_basis_id:
         # Use legal basis from data
         lines.append(f"- ✅ **Direct award properly justified:** {legal_basis_id} exemption documented")
@@ -1734,7 +1734,9 @@ def render_canonical_brief(packet: dict) -> str:
     lines.append("")
     
     lines.append("**Recommended Actions:**")
-    if buyer.get('name'):
+    if len(award_ids) <= 1:
+        lines.append(f"1. Check award references with {buyer.get('name') or 'the buyer'} against the signed contract")
+    elif buyer.get('name'):
         lines.append(f"1. Contact {buyer['name']} to clarify award ID change between releases")
     else:
         lines.append("1. Contact buyer to clarify award ID change between releases")

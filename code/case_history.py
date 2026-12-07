@@ -14,6 +14,7 @@ from watch_identity import digest
 from watch_journal import utc
 from brief_verify import verify_brief, VerificationResult
 from linkage_assessment import assess_linkage
+from financial_observation import PopulationError
 
 SCHEMA = 'sunlight.case-history.v1'
 RULE = 'reported-award-before-reported-deadline.v1'
@@ -67,8 +68,14 @@ def case_history(observations, *, published_by=None, known_by=None, reviews=()):
         
         # Among items that pass cutoffs, keep the latest captured_at
         if cutoff_items:
-            cutoff_items.sort(key=lambda x: x['reference']['captured_at'] or '', reverse=True)
-            latest_item = cutoff_items[0]
+            def captured(item):
+                value = item['reference']['captured_at']
+                return utc(value) if value else ''
+            latest = max(map(captured, cutoff_items))
+            winners = [item for item in cutoff_items if captured(item) == latest]
+            if len({item['reference']['retained_sha256'] for item in winners}) != 1:
+                raise ValueError(f'Conflicting captures for release {release_id}')
+            latest_item = min(winners, key=digest)
             record, ref = latest_item['record'], latest_item['reference']
             timeline[digest(latest_item)] = latest_item
 
@@ -91,7 +98,7 @@ def case_history(observations, *, published_by=None, known_by=None, reviews=()):
         pub_date = ref.get('published_at', '')
         # Get original awards from record to check for explicit status field
         record = timeline[key]['record']
-        original_awards = {a.get('id'): a for a in record.get('awards', []) if isinstance(a.get('id'), str)}
+        original_awards = {a.get('id'): a for a in record.get('awards', []) if isinstance(a, dict) and isinstance(a.get('id'), str)}
         for award in trace['awards']:
             aid = award['award_id']
             if isinstance(aid, str) and aid.strip():
@@ -244,6 +251,8 @@ def offline_bundle(packet, brief: str | None = None, *, require_institutional_va
     # Run linkage assessment and add version to packet
     from linkage_assessment import assess_linkage, ASSESSMENT_VERSION
     linkage = assess_linkage(packet)
+    if not linkage['coverage']['invariants_passed']:
+        raise PopulationError('Financial population or accounting invariant failed')
     packet_with_assessment = dict(packet, assessment_version=ASSESSMENT_VERSION)
     assessment_digest = digest(linkage)
     
@@ -311,7 +320,7 @@ def offline_bundle(packet, brief: str | None = None, *, require_institutional_va
             archive.writestr('brief_verification.json', json.dumps(receipt, indent=2))
         archive.writestr('README.txt', 'Run python3 case_history.py case.json and compare the printed digest with case.sha256. '
                          'Keep a separately trusted copy of the digest to detect replacement of the entire bundle.\n')
-        for name in ('case_history.py', 'award_finance.py', 'evidence_reference.py', 'watch_identity.py', 'watch_journal.py', 'brief_verify.py', 'linkage_assessment.py', 'monetary.py', 'economic_state.py'):
+        for name in ('case_history.py', 'award_finance.py', 'evidence_reference.py', 'watch_identity.py', 'watch_journal.py', 'brief_verify.py', 'linkage_assessment.py', 'monetary.py', 'economic_state.py', 'financial_observation.py'):
             archive.write(Path(__file__).with_name(name), name)
     return output.getvalue()
 

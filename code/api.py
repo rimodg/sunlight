@@ -789,6 +789,7 @@ def replay_case_history(request: CaseHistoryRequest, download: bool = False):
     A packet that cannot be replayed identically is rejected.
     If a brief is provided, it is verified against the evidence before return.
     """
+    from financial_observation import PopulationError
     from case_history import case_history, observation, offline_bundle, verify_packet
     from brief_verify import verify_brief
     try:
@@ -811,6 +812,8 @@ def replay_case_history(request: CaseHistoryRequest, download: bool = False):
             return Response(offline_bundle(packet, brief=request.brief), media_type="application/zip",
                             headers={"Content-Disposition": 'attachment; filename="sunlight-case.zip"'})
         return packet
+    except PopulationError as exc:
+        raise HTTPException(422, detail={"code": "financial_population_invalid"}) from exc
     except (AttributeError, KeyError, TypeError, ValueError) as exc:
         raise HTTPException(422, "Invalid case history input") from exc
 
