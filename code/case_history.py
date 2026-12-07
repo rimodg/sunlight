@@ -62,9 +62,17 @@ def case_history(observations, *, published_by=None, known_by=None, reviews=()):
     findings, changes = _timing_history(timeline, versions, order)
     award_sources = defaultdict(list)
     award_status_by_id = {}  # Track award status by (evidence, award_id)
+    # Track latest award status per award_id (by publication date)
+    latest_award_status = {}
+    award_pub_dates = {}
     contract_events = []
     for key in versions:
         trace = release_finance(timeline[key]['record'])
+        ref = timeline[key]['reference']
+        pub_date = ref.get('published_at', '')
+        # Get original awards from record to check for explicit status field
+        record = timeline[key]['record']
+        original_awards = {a.get('id'): a for a in record.get('awards', []) if isinstance(a.get('id'), str)}
         for award in trace['awards']:
             aid = award['award_id']
             if isinstance(aid, str) and aid.strip():
@@ -72,22 +80,35 @@ def case_history(observations, *, published_by=None, known_by=None, reviews=()):
                 # Track award status for cancellation checking
                 # The trace from release_finance uses 'award_status' field
                 award_status_by_id[(key, aid)] = award.get('award_status')
+                # Track latest award status by publication date
+                # Only update if there's an EXPLICIT status field in the original record
+                # Missing status should NOT override previous explicit status
+                orig_award = original_awards.get(aid)
+                if orig_award and 'status' in orig_award:
+                    current_pub = award_pub_dates.get(aid, '')
+                    if not current_pub or (pub_date and pub_date > current_pub):
+                        award_pub_dates[aid] = pub_date
+                        latest_award_status[aid] = orig_award.get('status')
             contract_events.extend((key, aid, c) for c in award['linked_contracts'])
         contract_events.extend((key, c['award_reference'], c) for c in trace['unresolved_contracts'])
     contract_refs = defaultdict(lambda: defaultdict(list))
     for evidence_id, aid, contract in contract_events:
         if isinstance(contract['id'], str) and isinstance(aid, str) and aid:
             contract_refs[contract['id']][aid].append({'evidence': evidence_id, 'path': contract['path'] + '/awardID'})
-    def _contract_link_status(contract, aid, matches, candidates, inferred, evidence_key, award_status_by_id):
+    def _contract_link_status(contract, aid, matches, candidates, inferred, evidence_key, award_status_by_id, latest_award_status):
         """Determine the linkage status for a contract, considering cancellation."""
         contract_status = contract.get('status')
         # Cancelled contracts are not actively linked
         if contract_status == 'cancelled':
             return 'cancelled'
         # Cancelled awards are not valid active endpoints
-        # Check if the award from the SAME release (evidence_key) is cancelled
+        # Check the LATEST award status across all releases
         if aid:
-            award_status = award_status_by_id.get((evidence_key, aid))
+            # Use latest known status of the award
+            award_status = latest_award_status.get(aid)
+            # If no explicit status in any release, check the same-release status as fallback
+            if award_status is None:
+                award_status = award_status_by_id.get((evidence_key, aid))
             if award_status == 'cancelled':
                 return 'cancelled'
         if ambiguous or len(candidates) > 1:
@@ -108,7 +129,7 @@ def case_history(observations, *, published_by=None, known_by=None, reviews=()):
                 inferred = True
         matches = award_sources.get(aid, []) if isinstance(aid, str) else []
         ambiguous = len({m['evidence'] for m in matches}) != len(matches)
-        status = _contract_link_status(contract, aid, matches, candidates, inferred, key, award_status_by_id)
+        status = _contract_link_status(contract, aid, matches, candidates, inferred, key, award_status_by_id, latest_award_status)
         links.append({'contract_evidence': key, 'contract': contract, 'award_id': aid,
                       'status': status,
                       'basis': 'same_contract_id' if inferred else 'published_award_reference',
@@ -271,7 +292,7 @@ def offline_bundle(packet, brief: str | None = None, *, require_institutional_va
             archive.writestr('brief_verification.json', json.dumps(receipt, indent=2))
         archive.writestr('README.txt', 'Run python3 case_history.py case.json and compare the printed digest with case.sha256. '
                          'Keep a separately trusted copy of the digest to detect replacement of the entire bundle.\n')
-        for name in ('case_history.py', 'award_finance.py', 'evidence_reference.py', 'watch_identity.py', 'watch_journal.py', 'brief_verify.py', 'linkage_assessment.py', 'monetary.py'):
+        for name in ('case_history.py', 'award_finance.py', 'evidence_reference.py', 'watch_identity.py', 'watch_journal.py', 'brief_verify.py', 'linkage_assessment.py', 'monetary.py', 'economic_state.py'):
             archive.write(Path(__file__).with_name(name), name)
     return output.getvalue()
 
