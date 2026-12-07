@@ -299,23 +299,16 @@ def _compute_coverage(financial_links: List[Dict], observations: List[Dict]) -> 
             linked_award_identities.add(award_key)
             linked_contract_identities.add(contract_key)
             
-            # Get monetary values for currency comparison
-            award_value_obj = None
-            contract_value_obj = contract.get('value')
+            # Get monetary values for currency comparison from the authoritative eligible values
+            # Use the normalized monetary values from eligible_award_values (which has the latest version)
+            award_norm = eligible_award_values.get(award_key)
+            contract_norm = eligible_contract_values.get(contract_key)
             
-            # Find the award's value from eligible_award_values
-            if award_key in eligible_award_values:
-                # We need the original amount object for comparison
-                # award_evidence is the observation digest, use obs_by_evidence map
-                obs = obs_by_evidence.get(award_evidence)
-                if obs:
-                    for a in obs.get('record', {}).get('awards', []):
-                        if a.get('id') == award_id:
-                            award_value_obj = a.get('value')
-                            break
-            
-            # Compare currencies
-            currency_comparison = compare_currencies(award_value_obj, contract.get('value'))
+            # Compare currencies using the authoritative normalized values
+            currency_comparison = compare_currencies(
+                {'amount': str(award_norm.amount) if award_norm and award_norm.amount is not None else None, 'currency': award_norm.currency} if award_norm else None,
+                {'amount': str(contract_norm.amount) if contract_norm and contract_norm.amount is not None else None, 'currency': contract_norm.currency} if contract_norm else None
+            )
             
             linked_relationships.append({
                 'award_key': award_key,

@@ -27,7 +27,7 @@
 | Dimension | Finding | Evidence | Confidence |
 |-----------|---------|----------|------------|
 | **Award-Contract Link** | **PARTIALLY LINKED** — Some awards/contracts linked, others unlinked | Core financial_links: 1 link(s) assessed | High |
-| **Currency Consistency** | **UNKNOWN** — Currency unknown: Award monetary value is missing amount | award monetary value invalid or missing | High |
+| **Currency Consistency** | **UNKNOWN** — Currency unknown: Award monetary value is missing currency | award monetary value invalid or missing | High |
 | **Procurement Method** | **DIRECT AWARD** — Single supplier, intellectual property exemption (PA23 Sch.5) | tender.procurementMethod=direct; rationale=2023/54 | High |
 | **Competition** | **NOT APPLICABLE** — Direct award, no competition expected | procurementMethod=direct, 1 tenderer implied | High |
 | **Financial Trace** | **INCOMPLETE** — Some awards or contracts unlinked | release_finance: 2 releases, 0 cross-release links | High |

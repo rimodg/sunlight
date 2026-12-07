@@ -447,6 +447,10 @@ def _verify_verified_result_claim(claim: Claim, case_packet: dict) -> bool:
         coverage = linkage.get('coverage', {})
         currency_comparisons = coverage.get('currency_comparisons', [])
         
+        # If no validated currency comparisons exist, brief must report NOT_COMPARABLE
+        if not currency_comparisons:
+            return 'not_comparable' in value.lower()
+        
         has_mismatch = False
         has_unknown = False
         for cc in currency_comparisons:
@@ -1316,16 +1320,20 @@ def render_canonical_brief(packet: dict) -> str:
         currency_desc = "; ".join(currency_pairs)
         currency_evidence = "; ".join([cc.get('evidence', '') for cc in currency_comparisons if cc.get('evidence')])
     else:
-        # Fallback to original logic if no comparisons available
-        if contract_currencies:
+        # No validated currency comparisons available - cannot determine consistency
+        currency_status = "NOT_COMPARABLE"
+        if award_currencies and contract_currencies:
             award_curr_str = ', '.join([f"{curr} {_format_amount_no_currency(award_amounts_by_currency.get(curr, 0))}" for curr in award_currencies])
             contract_curr_str = ', '.join([f"{curr} {_format_amount_no_currency(contract_amounts_by_currency.get(curr, 0))}" for curr in contract_currencies])
-            currency_desc = f"Award in {award_curr_str}, Contract in {contract_curr_str}"
-            currency_evidence = f"Release 1 award.value.currency={award_currencies[0] if award_currencies else 'N/A'}; Release 2 contract.value.currency={contract_currencies[0] if contract_currencies else 'N/A'}"
-        else:
+            currency_desc = f"Award in {award_curr_str}, Contract in {contract_curr_str} (no validated relationship)"
+            currency_evidence = "No validated award-contract relationship for currency comparison"
+        elif award_currencies:
             award_curr_str = ', '.join([f"{curr} {_format_amount_no_currency(award_amounts_by_currency.get(curr, 0))}" for curr in award_currencies])
             currency_desc = f"Award in {award_curr_str}"
-            currency_evidence = f"Release 1 award.value.currency={award_currencies[0] if award_currencies else 'N/A'}"
+            currency_evidence = f"No contracts to compare; Release 1 award.value.currency={award_currencies[0] if award_currencies else 'N/A'}"
+        else:
+            currency_desc = "No award or contract currencies observed"
+            currency_evidence = "Insufficient data for currency comparison"
     
     lines.append(f"| **Currency Consistency** | **{currency_status}** — {currency_desc} | {currency_evidence} | High |")
     
