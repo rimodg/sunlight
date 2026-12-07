@@ -147,6 +147,9 @@ class EconomicState:
     invariants_passed: bool = True
     invariant_errors: List[str] = field(default_factory=list)
     
+    # Partition diagnostics (data quality findings, not invariant failures)
+    partition_diagnostic_errors: List[str] = field(default_factory=list)
+    
     # Coverage metrics
     award_coverage: Optional[Dict] = None
     contract_coverage: Optional[Dict] = None
@@ -164,7 +167,9 @@ def _award_key(award: Dict) -> Tuple[str, str]:
 
 
 def _contract_key(contract: Dict) -> Tuple[str, str]:
-    return (contract.get('ocid', ''), contract.get('id', ''))
+    # Support both 'id' (raw observations) and 'contract_id' (normalized records)
+    cid = contract.get('contract_id') or contract.get('id', '')
+    return (contract.get('ocid', ''), cid)
 
 
 def _deduplicate_entities(
@@ -173,24 +178,99 @@ def _deduplicate_entities(
     evidence_date_field: str = 'evidence_date',
     status_field: str = 'status',
     value_field: str = 'value'
-) -> List[Dict]:
-    """Deduplicate entities by key, preferring latest explicit status then latest date."""
+) -> Tuple[List[Dict], List[Dict]]:
+    """
+    Deduplicate entities by key, merging information across observations.
+    
+    Returns:
+        (unique_entities, ambiguous_entities)
+        
+    Entities from the same observation (release) with the same key are considered
+    ambiguous conflicts and are NOT merged. Only entities from different observations
+    are deduplicated, merging explicit status (preserved if any) with latest values.
+    """
     groups = defaultdict(list)
     for e in entities:
         key = key_func(e)
         groups[key].append(e)
     
     unique = []
+    ambiguous = []
+    
     for key, group in groups.items():
-        # Prefer: explicit status, then latest evidence date, then most complete data
-        best = max(group, key=lambda e: (
+        # Group by observation (evidence source)
+        by_observation = defaultdict(list)
+        for e in group:
+            obs = e.get('evidence', '')
+            by_observation[obs].append(e)
+        
+        # Check for within-observation conflicts
+        has_conflict = False
+        for obs, obs_entities in by_observation.items():
+            if len(obs_entities) > 1:
+                # Multiple entities with same key in same observation = conflict
+                has_conflict = True
+                # Add all conflicting entities to ambiguous list
+                for e in obs_entities:
+                    e_copy = dict(e)
+                    e_copy['_ambiguity_reason'] = f'duplicate_key_in_same_observation: {obs}'
+                    ambiguous.append(e_copy)
+        
+        if has_conflict:
+            # Don't deduplicate - all entities from this key are ambiguous
+            # But we still need to pick one for the "current state" - use the latest across observations
+            pass  # Will handle below
+        
+        # Merge across observations:
+        # - Explicit status: preserved if ANY observation has it (prefer active over cancelled if conflict)
+        # - Value: from latest observation (by evidence_date)
+        # - Evidence date: from latest observation
+        # - Evidence digest: from latest observation
+        
+        # Sort observations by evidence_date (latest first)
+        obs_dates = []
+        for obs, obs_entities in by_observation.items():
+            obs_date = obs_entities[0].get(evidence_date_field, '')
+            obs_dates.append((obs_date, obs))
+        
+        obs_dates.sort(reverse=True)  # Latest first
+        
+        if not obs_dates:
+            continue
+            
+        latest_obs = obs_dates[0][1]
+        latest_entities = by_observation[latest_obs]
+        
+        # Pick the best entity from the latest observation as the base
+        base = max(latest_entities, key=lambda e: (
             e.get('explicit_status', False),
             e.get(evidence_date_field, ''),
             len(str(e.get(value_field, ''))),
             len(str(e.get('path', '')))
         ))
-        unique.append(best)
-    return unique
+        
+        # Merge explicit status from ALL observations
+        # If any observation has explicit status, use it (prefer non-cancelled if multiple)
+        merged_status = base['status']
+        merged_explicit = base['explicit_status']
+        
+        for obs, obs_entities in by_observation.items():
+            for e in obs_entities:
+                if e.get('explicit_status', False):
+                    merged_explicit = True
+                    # Prefer non-cancelled status if we have a choice
+                    if e['status'] != 'cancelled' and merged_status == 'cancelled':
+                        merged_status = e['status']
+                    elif merged_status not in ('cancelled', 'superseded'):
+                        merged_status = e['status']
+        
+        # Create merged entity
+        merged = dict(base)
+        merged['status'] = merged_status
+        merged['explicit_status'] = merged_explicit
+        unique.append(merged)
+    
+    return unique, ambiguous
 
 
 def resolve_economic_state(
@@ -315,8 +395,17 @@ def resolve_economic_state(
             })
     
     # Deduplicate to current state (latest explicit status, then latest date)
-    unique_awards = _deduplicate_entities(all_awards, _award_key)
-    unique_contracts = _deduplicate_entities(all_contracts, _contract_key)
+    # Also detect within-release ambiguities
+    unique_awards, ambiguous_awards = _deduplicate_entities(all_awards, _award_key)
+    unique_contracts, ambiguous_contracts = _deduplicate_entities(all_contracts, _contract_key)
+    
+    # Track ambiguity conflicts for partition diagnostics (not invariant errors)
+    # Ambiguity is a data quality finding, not an accounting invariant failure
+    partition_diagnostic_errors = []
+    for a in ambiguous_awards:
+        partition_diagnostic_errors.append(f"award_id_conflict_in_same_release: {a.get('_ambiguity_reason', 'unknown')}")
+    for c in ambiguous_contracts:
+        partition_diagnostic_errors.append(f"contract_id_conflict_in_same_release: {c.get('_ambiguity_reason', 'unknown')}")
     
     # Build EconomicEntity objects
     award_entities = {}
@@ -365,6 +454,16 @@ def resolve_economic_state(
         if aid and isinstance(aid, str) and aid.strip():
             contract_to_award_ref[(c['ocid'], c['contract_id'])] = aid
     
+    # Track ambiguous award IDs (from within-release conflicts)
+    ambiguous_award_ids = set()
+    for a in ambiguous_awards:
+        ambiguous_award_ids.add((a['ocid'], a['award_id']))
+    
+    # Track ambiguous contract IDs
+    ambiguous_contract_ids = set()
+    for c in ambiguous_contracts:
+        ambiguous_contract_ids.add((c['ocid'], c['contract_id']))
+    
     # Determine relationship status for each contract
     validated_rels = []
     unresolved_rels = []
@@ -386,6 +485,42 @@ def resolve_economic_state(
                     referenced_award_id='',
                     reason='missing_award_reference',
                     evidence_lineage=[{'evidence': c['evidence'], 'path': c['contract_path']}]
+                ))
+            continue
+        
+        # Find matching award(s)
+        matching_awards = [
+            award_entities[key] for key in award_entities
+            if key.entity_id == aid and key.ocid == c['ocid']
+        ]
+        
+        # Check if this contract references an ambiguous award ID
+        contract_award_key = (c['ocid'], aid)
+        if contract_award_key in ambiguous_award_ids:
+            # This contract references an award ID that has within-release conflicts
+            contract_entity = contract_entities.get(EconomicIdentity(c['ocid'], c['contract_id'], 'contract'))
+            if contract_entity:
+                # Find all candidate awards (including the ambiguous ones)
+                candidate_awards = []
+                for a in all_awards:
+                    if a['award_id'] == aid and a['ocid'] == c['ocid']:
+                        # Create entity for each ambiguous award
+                        identity = EconomicIdentity(a['ocid'], a['award_id'], 'award')
+                        entity = EconomicEntity(
+                            identity=identity,
+                            status=a['status'],
+                            value=a['value'],
+                            evidence_date=a['evidence_date'],
+                            evidence_digest=a['evidence_digest'],
+                            explicit_status=a['explicit_status'],
+                            original_record=a['original_record'],
+                        )
+                        candidate_awards.append(entity)
+                
+                ambiguous_rels.append(AmbiguousRelationship(
+                    contract=contract_entity,
+                    candidate_awards=candidate_awards,
+                    reason='award_id_conflict_in_same_release'
                 ))
             continue
         
@@ -444,61 +579,76 @@ def resolve_economic_state(
                 ))
     
     # Compute monetary partitions independently (use mutable dicts for accumulation)
+    # Track known currency partitions and unknown monetary values separately
     award_partitions_accum = {}
+    award_unknown_count = 0
     for entity in award_entities.values():
-        if not entity.value or not entity.value.has_known_amount() or not entity.value.has_known_currency():
-            continue
-        curr = entity.value.currency
-        if curr not in award_partitions_accum:
-            award_partitions_accum[curr] = {
-                'currency': curr,
-                'eligible_value': Decimal('0'),
-                'linked_value': Decimal('0'),
-                'unlinked_unresolved_value': Decimal('0'),
-                'unknown_count': 0
-            }
-        part = award_partitions_accum[curr]
-        part['eligible_value'] += entity.value.amount
-        # Check if this award is linked
-        is_linked = any(r.award.identity == entity.identity for r in validated_rels)
-        if is_linked:
-            part['linked_value'] += entity.value.amount
+        if entity.value and entity.value.has_known_amount() and entity.value.has_known_currency():
+            curr = entity.value.currency
+            if curr not in award_partitions_accum:
+                award_partitions_accum[curr] = {
+                    'currency': curr,
+                    'eligible_value': Decimal('0'),
+                    'linked_value': Decimal('0'),
+                    'unlinked_unresolved_value': Decimal('0'),
+                    'unknown_count': 0
+                }
+            part = award_partitions_accum[curr]
+            part['eligible_value'] += entity.value.amount
+            # Check if this award is linked
+            is_linked = any(r.award.identity == entity.identity for r in validated_rels)
+            if is_linked:
+                part['linked_value'] += entity.value.amount
+            else:
+                part['unlinked_unresolved_value'] += entity.value.amount
         else:
-            part['unlinked_unresolved_value'] += entity.value.amount
+            # Unknown monetary value - track separately
+            award_unknown_count += 1
     
     contract_partitions_accum = {}
+    contract_unknown_count = 0
     for entity in contract_entities.values():
-        if not entity.value or not entity.value.has_known_amount() or not entity.value.has_known_currency():
-            continue
-        curr = entity.value.currency
-        if curr not in contract_partitions_accum:
-            contract_partitions_accum[curr] = {
-                'currency': curr,
-                'eligible_value': Decimal('0'),
-                'linked_value': Decimal('0'),
-                'unlinked_unresolved_value': Decimal('0'),
-                'unknown_count': 0
-            }
-        part = contract_partitions_accum[curr]
-        part['eligible_value'] += entity.value.amount
-        # Check if this contract is linked
-        is_linked = any(r.contract.identity == entity.identity for r in validated_rels)
-        if is_linked:
-            part['linked_value'] += entity.value.amount
+        if entity.value and entity.value.has_known_amount() and entity.value.has_known_currency():
+            curr = entity.value.currency
+            if curr not in contract_partitions_accum:
+                contract_partitions_accum[curr] = {
+                    'currency': curr,
+                    'eligible_value': Decimal('0'),
+                    'linked_value': Decimal('0'),
+                    'unlinked_unresolved_value': Decimal('0'),
+                    'unknown_count': 0
+                }
+            part = contract_partitions_accum[curr]
+            part['eligible_value'] += entity.value.amount
+            # Check if this contract is linked
+            is_linked = any(r.contract.identity == entity.identity for r in validated_rels)
+            if is_linked:
+                part['linked_value'] += entity.value.amount
+            else:
+                part['unlinked_unresolved_value'] += entity.value.amount
         else:
-            part['unlinked_unresolved_value'] += entity.value.amount
+            # Unknown monetary value - track separately
+            contract_unknown_count += 1
     
-    # Count unknowns
-    for entity in award_entities.values():
-        if not entity.has_known_value:
-            for part in award_partitions_accum.values():
-                part['unknown_count'] += 1
-                break
-    for entity in contract_entities.values():
-        if not entity.has_known_value:
-            for part in contract_partitions_accum.values():
-                part['unknown_count'] += 1
-                break
+    # Always create a separate UNKNOWN partition for unknown monetary values
+    # This preserves the distinction between known and unknown monetary populations
+    if award_unknown_count > 0:
+        award_partitions_accum['UNKNOWN'] = {
+            'currency': 'UNKNOWN',
+            'eligible_value': Decimal('0'),
+            'linked_value': Decimal('0'),
+            'unlinked_unresolved_value': Decimal('0'),
+            'unknown_count': award_unknown_count
+        }
+    
+    if contract_unknown_count > 0:
+        contract_partitions_accum['UNKNOWN'] = {
+            'currency': 'UNKNOWN',
+            'eligible_value': Decimal('0'),
+            'linked_value': Decimal('0'),
+            'unlinked_unresolved_value': Decimal('0'),
+            'unknown_count': contract_unknown_count
+        }
     
     # Convert to MonetaryPartition objects
     award_partitions = {}
@@ -717,6 +867,7 @@ def resolve_economic_state(
         contract_partitions=contract_partitions,
         invariants_passed=invariants_passed,
         invariant_errors=invariant_errors,
+        partition_diagnostic_errors=partition_diagnostic_errors,
         award_coverage=award_coverage,
         contract_coverage=contract_coverage,
         value_coverage=value_coverage,
@@ -790,20 +941,21 @@ def economic_state_to_linkage_assessment(state: EconomicState) -> Dict:
         'invariant_errors': state.invariant_errors,
         'currency_comparisons': state.currency_comparisons,
         'eligible_award_count': len([e for e in state.awards.values() if e.is_eligible]),
-        'linked_award_count': len(state.validated_relationships),
+        'linked_award_count': len({r.award.identity for r in state.validated_relationships}),
         'eligible_contract_count': len([e for e in state.contracts.values() if e.is_eligible]),
-        'linked_contract_count': len(state.validated_relationships),
-        'unlinked_award_count': len(state.awards) - len(state.validated_relationships),
+        'linked_contract_count': len({r.contract.identity for r in state.validated_relationships}),
+        'unlinked_award_count': len([e for e in state.awards.values() if e.is_eligible]) - len({r.award.identity for r in state.validated_relationships}),
         'unresolved_contract_count': len(state.unresolved_relationships),
         'partition_validation': {
             'eligible_awards': len([e for e in state.awards.values() if e.is_eligible]),
-            'linked_awards': len(state.validated_relationships),
-            'unlinked_awards': len(state.awards) - len(state.validated_relationships),
+            'linked_awards': len({r.award.identity for r in state.validated_relationships}),
+            'unlinked_awards': len([e for e in state.awards.values() if e.is_eligible]) - len({r.award.identity for r in state.validated_relationships}),
             'eligible_contracts': len([e for e in state.contracts.values() if e.is_eligible]),
-            'linked_contracts': len(state.validated_relationships),
+            'linked_contracts': len({r.contract.identity for r in state.validated_relationships}),
             'unresolved_contracts': len(state.unresolved_relationships),
-            'partition_errors': [],
+            'partition_errors': state.partition_diagnostic_errors,
         },
+        'financial_links': financial_links,
     }
     
     # Determine aggregate assessment
