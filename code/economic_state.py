@@ -372,27 +372,46 @@ def resolve_economic_state(
         # Process contracts from this observation
         for i, contract in enumerate(record.get('contracts', [])):
             cid = contract.get('id')
-            if not (isinstance(cid, str) and cid.strip()):
-                continue
             explicit_status = 'status' in contract
             status = contract.get('status', 'active')
             value_obj = contract.get('value')
             norm_value = normalize_monetary(value_obj) if value_obj else None
             award_ref = contract.get('awardID')
             
-            all_contracts.append({
-                'ocid': ocid,
-                'contract_id': cid,
-                'contract_path': f'/contracts/{i}',
-                'status': status,
-                'explicit_status': explicit_status,
-                'evidence': evidence_id,
-                'evidence_date': evidence_date,
-                'evidence_digest': evidence_digest,
-                'value': norm_value,
-                'award_reference': award_ref,
-                'original_record': contract,
-            })
+            if isinstance(cid, str) and cid.strip():
+                # Contract with valid identifier - track for economic identity resolution
+                all_contracts.append({
+                    'ocid': ocid,
+                    'contract_id': cid,
+                    'contract_path': f'/contracts/{i}',
+                    'status': status,
+                    'explicit_status': explicit_status,
+                    'evidence': evidence_id,
+                    'evidence_date': evidence_date,
+                    'evidence_digest': evidence_digest,
+                    'value': norm_value,
+                    'award_reference': award_ref,
+                    'original_record': contract,
+                    'has_valid_id': True,
+                })
+            else:
+                # Contract with missing/invalid identifier - track as unidentified observation
+                # Generate a synthetic occurrence identity for tracking
+                synthetic_id = f"__unidentified_{i}__"
+                all_contracts.append({
+                    'ocid': ocid,
+                    'contract_id': synthetic_id,
+                    'contract_path': f'/contracts/{i}',
+                    'status': status,
+                    'explicit_status': explicit_status,
+                    'evidence': evidence_id,
+                    'evidence_date': evidence_date,
+                    'evidence_digest': evidence_digest,
+                    'value': norm_value,
+                    'award_reference': award_ref,
+                    'original_record': contract,
+                    'has_valid_id': False,
+                })
     
     # Deduplicate to current state (latest explicit status, then latest date)
     # Also detect within-release ambiguities
@@ -427,7 +446,13 @@ def resolve_economic_state(
         award_entities[identity] = entity
     
     contract_entities = {}
+    # Track unidentified contracts separately for monetary totals
+    unidentified_contracts = []
     for c in unique_contracts:
+        # Skip contracts without valid identifiers for economic entity resolution
+        if not c.get('has_valid_id', True):
+            unidentified_contracts.append(c)
+            continue
         # Check eligibility: not cancelled or superseded
         is_eligible = c['status'] not in ('cancelled', 'superseded')
         if not is_eligible:
@@ -444,12 +469,13 @@ def resolve_economic_state(
         )
         contract_entities[identity] = entity
     
+    # Filter unique_contracts to only those with valid IDs for economic processing
+    eligible_contracts = [c for c in unique_contracts if c.get('has_valid_id', True) and c['status'] not in ('cancelled', 'superseded')]
+    
     # Build financial relationships
     # First, find which awards are referenced by which contracts
     contract_to_award_ref = {}
-    for c in unique_contracts:
-        if c['status'] in ('cancelled', 'superseded'):
-            continue
+    for c in eligible_contracts:
         aid = c['award_reference']
         if aid and isinstance(aid, str) and aid.strip():
             contract_to_award_ref[(c['ocid'], c['contract_id'])] = aid
@@ -459,20 +485,18 @@ def resolve_economic_state(
     for a in ambiguous_awards:
         ambiguous_award_ids.add((a['ocid'], a['award_id']))
     
-    # Track ambiguous contract IDs
+    # Track ambiguous contract IDs (only for those with valid IDs)
     ambiguous_contract_ids = set()
     for c in ambiguous_contracts:
-        ambiguous_contract_ids.add((c['ocid'], c['contract_id']))
+        if c.get('has_valid_id', True):
+            ambiguous_contract_ids.add((c['ocid'], c['contract_id']))
     
     # Determine relationship status for each contract
     validated_rels = []
     unresolved_rels = []
     ambiguous_rels = []
     
-    for c in unique_contracts:
-        if c['status'] in ('cancelled', 'superseded'):
-            continue
-        
+    for c in eligible_contracts:
         contract_id = (c['ocid'], c['contract_id'])
         aid = c['award_reference']
         
@@ -628,6 +652,26 @@ def resolve_economic_state(
                 part['unlinked_unresolved_value'] += entity.value.amount
         else:
             # Unknown monetary value - track separately
+            contract_unknown_count += 1
+    
+    # Add unidentified contracts (missing identifiers) to observed totals
+    # These contribute to observed totals but cannot be linked
+    for c in unidentified_contracts:
+        if c['value'] and c['value'].has_known_amount() and c['value'].has_known_currency():
+            curr = c['value'].currency
+            if curr not in contract_partitions_accum:
+                contract_partitions_accum[curr] = {
+                    'currency': curr,
+                    'eligible_value': Decimal('0'),
+                    'linked_value': Decimal('0'),
+                    'unlinked_unresolved_value': Decimal('0'),
+                    'unknown_count': 0
+                }
+            part = contract_partitions_accum[curr]
+            part['eligible_value'] += c['value'].amount
+            # Unidentified contracts cannot be linked
+            part['unlinked_unresolved_value'] += c['value'].amount
+        elif c['value'] and (not c['value'].has_known_amount() or not c['value'].has_known_currency()):
             contract_unknown_count += 1
     
     # Always create a separate UNKNOWN partition for unknown monetary values

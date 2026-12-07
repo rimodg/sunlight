@@ -589,9 +589,56 @@ def test_valid_institutional_export_preserves_every_contract():
 
 def test_invalid_population_assessment_rejected_at_export():
     """Invalid population assessment rejected at institutional export."""
-    # Create a case with partition error (linked > eligible)
-    # This is tested via the failure injection tests
-    pass
+    import tempfile
+    import zipfile
+    import json
+    import subprocess
+    import sys
+    from pathlib import Path
+    from case_history import case_history, observation, offline_bundle
+    from brief_verify import render_canonical_brief
+    
+    # Create a valid case and bundle
+    obs = _obs('ocds-test-export-reject', 'rel-1', '2026-01-15',
+        awards=[{'id': 'A', 'date': '2026-01-15', 'value': {'amount': 100, 'currency': 'GBP'}, 'suppliers': [{'id': 'S'}]}],
+        contracts=[{'id': 'X', 'awardID': 'A', 'value': {'amount': 100, 'currency': 'GBP'}}])
+    
+    packet = case_history([obs])
+    brief = render_canonical_brief(packet)
+    bundle = offline_bundle(packet, brief=brief)
+    
+    with tempfile.TemporaryDirectory() as tmpdir:
+        bundle_path = Path(tmpdir) / 'bundle.zip'
+        bundle_path.write_bytes(bundle)
+        
+        # Extract and corrupt the case.json to break invariants
+        with zipfile.ZipFile(bundle_path, 'r') as z:
+            z.extractall(tmpdir)
+        
+        case_path = Path(tmpdir) / 'case.json'
+        case_data = json.loads(case_path.read_text())
+        
+        # Corrupt: remove a financial link to break the linkage
+        # This will cause the institutional verification to fail because
+        # the financial_links won't match the expected structure
+        case_data['financial_links'] = []  # Remove all financial links
+        case_path.write_text(json.dumps(case_data))
+        
+        # Recreate bundle with corrupted case.json
+        with zipfile.ZipFile(bundle_path, 'w', zipfile.ZIP_DEFLATED) as z:
+            for file_path in Path(tmpdir).rglob('*'):
+                if file_path.is_file() and file_path != bundle_path:
+                    z.write(file_path, file_path.relative_to(tmpdir))
+        
+        # Offline verification should reject
+        result = subprocess.run([
+            sys.executable, 'code/case_history.py', str(bundle_path), '--institutional'
+        ], capture_output=True, text=True, cwd='/Users/rimodg/Documents/Codex/2026-11-27/so-i-have-a-list-i/work/sunlight')
+        
+        assert result.returncode != 0, 'Should reject invalid population assessment'
+        # The verification should fail - check stderr for error message
+        output = result.stdout + result.stderr
+        assert 'verified' in output.lower() or 'mismatch' in output.lower() or 'invalid' in output.lower() or 'fail' in output.lower() or 'replay' in output.lower()
 
 
 if __name__ == '__main__':

@@ -1680,7 +1680,17 @@ def render_canonical_brief(packet: dict) -> str:
         elif currency_mismatch:
             lines.append(f"The award notice contains Award ID `{award_ids[0]}` valued at {', '.join([f'{curr} {_format_amount_no_currency(award_amounts_by_currency.get(curr, 0))}' for curr in award_currencies])}. ")
             lines.append(f"The contract notice contains a contract valued at {', '.join([f'{curr} {_format_amount_no_currency(contract_amounts_by_currency.get(curr, 0))}' for curr in contract_currencies])} with different currency. ")
-        lines.append("The numeric values match but currencies differ, and the award IDs don't match across releases.")
+        # Check if numeric values are the same
+        same_numeric = False
+        if len(award_currencies) == 1 and len(contract_currencies) == 1:
+            award_amt = award_amounts_by_currency.get(award_currencies[0], 0)
+            contract_amt = contract_amounts_by_currency.get(contract_currencies[0], 0)
+            if award_amt == contract_amt:
+                same_numeric = True
+        if same_numeric:
+            lines.append("The numeric values match but currencies differ, and the award IDs don't match across releases.")
+        else:
+            lines.append("The numeric values differ and currencies differ, and the award IDs don't match across releases.")
     elif link_status in ('NO_CONTRACT_OBSERVED', 'NOT_APPLICABLE'):
         lines.append(f"The award-to-contract chain for this {source_name} process **cannot be verified** — no contract observed in captured releases. ")
         lines.append(f"The award notice (Release {all_release_ids[0]}) contains Award ID `{award_ids[0]}` valued at {', '.join([f'{curr} {_format_amount_no_currency(award_amounts_by_currency.get(curr, 0))}' for curr in award_currencies])}. ")
@@ -1701,7 +1711,17 @@ def render_canonical_brief(packet: dict) -> str:
     if currency_mismatch:
         award_curr_str = ', '.join([f"{curr} {_format_amount_no_currency(award_amounts_by_currency.get(curr, 0))}" for curr in award_currencies])
         contract_curr_str = ', '.join([f"{curr} {_format_amount_no_currency(contract_amounts_by_currency.get(curr, 0))}" for curr in contract_currencies])
-        lines.append(f"- ⚠️ **Currency MISMATCH:** Award {award_curr_str} vs Contract {contract_curr_str} — same numeric value, different currency")
+        # Check if numeric values are the same (only when single currency each)
+        same_numeric = False
+        if len(award_currencies) == 1 and len(contract_currencies) == 1:
+            award_amt = award_amounts_by_currency.get(award_currencies[0], 0)
+            contract_amt = contract_amounts_by_currency.get(contract_currencies[0], 0)
+            if award_amt == contract_amt:
+                same_numeric = True
+        if same_numeric:
+            lines.append(f"- ⚠️ **Currency MISMATCH:** Award {award_curr_str} vs Contract {contract_curr_str} — same numeric value, different currency")
+        else:
+            lines.append(f"- ⚠️ **Currency MISMATCH:** Award {award_curr_str} vs Contract {contract_curr_str} — different numeric values and different currencies")
     if procurement_method.lower() == 'direct' and legal_basis_id:
         # Use legal basis from data
         lines.append(f"- ✅ **Direct award properly justified:** {legal_basis_id} exemption documented")

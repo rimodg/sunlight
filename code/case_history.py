@@ -36,7 +36,6 @@ def case_history(observations, *, published_by=None, known_by=None, reviews=()):
         if limit is not None:
             utc(limit)
     # Group observations by release identifier to handle duplicate publications
-    # Keep the latest captured_at for each release identifier
     release_groups = defaultdict(list)
     scope = None
     for item in observations:
@@ -52,18 +51,26 @@ def case_history(observations, *, published_by=None, known_by=None, reviews=()):
         release_id = ref['identifier']
         release_groups[release_id].append(item)
     
-    # For each release identifier, keep the observation with the latest captured_at
+    # First apply cutoffs to all observations, THEN deduplicate among those that pass
+    # This ensures earlier valid observations aren't discarded because a later recapture fails the cutoff
     timeline = {}
     for release_id, items in release_groups.items():
-        # Sort by captured_at descending, keep the first (latest)
-        items.sort(key=lambda x: x['reference']['captured_at'] or '', reverse=True)
-        latest_item = items[0]
-        record, ref = latest_item['record'], latest_item['reference']
-        clocks = (ref['published_at'], ref['captured_at'])
-        if any(limit and (not value or utc(value) > utc(limit))
-               for value, limit in zip(clocks, (published_by, known_by))):
-            continue
-        timeline[digest(latest_item)] = latest_item
+        # First filter items by cutoffs
+        cutoff_items = []
+        for item in items:
+            record, ref = item['record'], item['reference']
+            clocks = (ref['published_at'], ref['captured_at'])
+            if any(limit and (not value or utc(value) > utc(limit))
+                   for value, limit in zip(clocks, (published_by, known_by))):
+                continue
+            cutoff_items.append(item)
+        
+        # Among items that pass cutoffs, keep the latest captured_at
+        if cutoff_items:
+            cutoff_items.sort(key=lambda x: x['reference']['captured_at'] or '', reverse=True)
+            latest_item = cutoff_items[0]
+            record, ref = latest_item['record'], latest_item['reference']
+            timeline[digest(latest_item)] = latest_item
 
     def order(key):
         ref = timeline[key]['reference']
