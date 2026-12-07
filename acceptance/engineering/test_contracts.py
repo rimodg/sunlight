@@ -197,3 +197,17 @@ def test_distributed_review(tmp_path):
     bad = replay()
     assert bad.returncode != 0 and "brief" in (bad.stdout + bad.stderr).lower()
     assert "All institutional verification checks passed" not in bad.stdout
+
+
+def test_empty_download():
+    obs = valid()
+    cutoff = "2026-02-28T00:00:00Z"
+    packet = case_history([obs], known_by=cutoff)
+    request = {"source": "independent", "known_by": cutoff,
+               "observations": [{"record": obs["record"], "captured_at": date(1)}]}
+    client = TestClient(app, raise_server_exceptions=False)
+    assert client.post("/cases/history", json=request).status_code == 200
+    for brief in (None, render_canonical_brief(packet)):
+        response = client.post("/cases/history?download=true", json=dict(request, brief=brief))
+        assert response.status_code == 422 and "zip" not in response.headers["content-type"]
+    assert not assess_linkage(packet)["institutional_verification"]["institutional_valid"]

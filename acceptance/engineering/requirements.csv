@@ -10,3 +10,4 @@ TIME-02,case_history.case_history,test_capture_conflict,Equal-time conflicting r
 TIME-03,brief_verify.render_canonical_brief,test_empty_cutoff,Explicitly report an empty evidence window
 REPORT-01,brief_verify.render_canonical_brief,test_correction,Do not infer identifier mismatch or currency conversion on correction
 ZIP-01,case_history.offline_bundle,test_distributed_review,Shipped code replays a genuine export and rejects a changed brief in isolation
+ZIP-02,linkage_assessment.assess_linkage,test_empty_download,No institutional download with or without a brief when the cutoff excludes all evidence
