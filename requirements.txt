@@ -30,7 +30,7 @@ numpy>=2.5.2
 # analysis modules: scipy for statistical_rigor_v2 and bulletproof_analyzer,
 # networkx for vendor/entity network analysis.
 scipy>=1.10.0
-networkx>=3.0
+networkx>=3.7
 
 # ── Data acquisition ──────────────────────────────────────────────────
 # Required only to INGEST new data, not to analyse what is already ingested.
