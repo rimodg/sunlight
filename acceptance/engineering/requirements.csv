@@ -33,3 +33,7 @@ WATCH-02,watch_capture.project_page,test_watch_rejects_precision_loss_at_capture
 TIME-09,economic_state.resolve_economic_state,test_partial_financial_publications_carry_and_clear_fields,Carry omitted financial terms with their evidence paths and clear explicit nulls
 TIME-10,economic_state.resolve_economic_state,test_simultaneous_publications_do_not_choose_an_amount,Withhold conflicting simultaneous terms without allowing release identifiers or recapture order to choose a winner
 STATE-01,economic_state.resolve_economic_state,test_only_in_force_statuses_contribute_to_current_totals,Exclude proposed and closed records from current amounts and preserve them in observed totals
+INV-01,linkage_assessment.assess_linkage,test_economic_eligibility_does_not_complete_institutional_verification,Report eligibility while showing required institutional checks are unexecuted
+INV-02,case_history.offline_bundle,test_download_without_brief_is_replay_only,Preserve an eligible replay download while withholding the institutional receipt
+INV-03,case_history.offline_bundle,test_institutional_receipt_requires_completed_checks,Bind passed checks and actual verified claims to an institutional receipt
+INV-04,case_history._verify_archive,test_trusted_verifier_rejects_altered_receipt_results,Refuse altered or ambiguously encoded receipt data

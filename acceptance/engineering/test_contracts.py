@@ -14,7 +14,7 @@ from fastapi.testclient import TestClient
 
 import economic_state as es
 from api import app
-from brief_verify import render_canonical_brief
+from brief_verify import render_canonical_brief, verify_brief
 from case_history import case_history, observation, offline_bundle, verify_packet
 from linkage_assessment import assess_linkage
 from monetary import normalize_monetary
@@ -818,3 +818,135 @@ def test_only_in_force_statuses_contribute_to_current_totals():
     assert coverage["invariants_passed"]
     text = render_canonical_brief(packet)
     assert "Current contract obligations: GBP 120" in text and "Observed contract values: GBP 210" in text
+
+
+INSTITUTIONAL_CHECKS = {
+    "replay_valid", "integrity_valid", "assessment_consistent", "brief_valid", "receipt_valid",
+}
+
+
+def trusted_review(path, *flags):
+    verifier = Path.cwd() / "code" / "case_history.py"
+    return subprocess.run(
+        [sys.executable, "-B", str(verifier), str(path), *flags],
+        cwd=path.parent,
+        env={"PYTHONNOUSERSITE": "1"},
+        timeout=30,
+        text=True,
+        capture_output=True,
+    )
+
+
+def institutional_download():
+    obs = valid()
+    packet = case_history([obs], known_by=date(5))
+    brief = render_canonical_brief(packet)
+    response = download(obs, brief)
+    return packet, brief, response
+
+
+def test_economic_eligibility_does_not_complete_institutional_verification():
+    assessment = assess_linkage(case_history([valid()]))
+    eligibility = assessment["institutional_verification"]
+    assert eligibility["institutional_valid"] is True
+    assert all(
+        condition["success"] is not True for condition in eligibility["conditions"]
+        if condition["condition"] in INSTITUTIONAL_CHECKS
+    )
+    verdict = assessment["institutional_verdict"]
+    assert verdict["institutional_valid"] is False
+    conditions = {check["condition"]: check for check in verdict["conditions"]}
+    assert INSTITUTIONAL_CHECKS <= conditions.keys()
+    for name in INSTITUTIONAL_CHECKS:
+        assert conditions[name]["executed"] is False
+        assert conditions[name]["success"] is None
+
+
+def test_download_without_brief_is_replay_only(tmp_path):
+    response = download(valid())
+    assert response.status_code == 200
+    with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
+        members = set(archive.namelist())
+    assert {"case.json", "case.sha256"} <= members
+    assert "CASE_PACKET.md" not in members
+    assert "brief_verification.json" not in members
+    path = tmp_path / "replay-only.zip"
+    path.write_bytes(response.content)
+    replay = trusted_review(path)
+    assert replay.returncode == 0 and "Checksum verified" in replay.stdout
+    assert "All institutional verification checks passed" not in replay.stdout
+    institutional = trusted_review(path, "--institutional")
+    assert institutional.returncode != 0
+    assert "brief" in (institutional.stdout + institutional.stderr).lower()
+    assert "All institutional verification checks passed" not in institutional.stdout
+
+
+def test_institutional_receipt_requires_completed_checks(tmp_path):
+    packet, brief, response = institutional_download()
+    assert response.status_code == 200
+    path = tmp_path / "institutional.zip"
+    path.write_bytes(response.content)
+    review = trusted_review(path, "--institutional")
+    assert review.returncode == 0 and "All institutional verification checks passed" in review.stdout
+    with zipfile.ZipFile(path) as archive:
+        receipt = json.loads(archive.read("brief_verification.json"))
+    assert receipt["receipt_version"] == "2.0"
+    result = verify_brief(brief, packet)
+    assert result.verified and len(result.claims) > 0
+    assert type(receipt["claims_verified"]) is int and receipt["claims_verified"] == len(result.claims)
+    verdict = receipt["institutional_verification"]
+    assert verdict["institutional_valid"] is True
+    conditions = {check["condition"]: check for check in verdict["conditions"]}
+    assert len(conditions) == len(verdict["conditions"])
+    assert INSTITUTIONAL_CHECKS <= conditions.keys()
+    for name in INSTITUTIONAL_CHECKS:
+        assert conditions[name]["executed"] is True
+        assert conditions[name]["success"] is True
+
+
+def test_trusted_verifier_rejects_altered_receipt_results(tmp_path):
+    _, _, response = institutional_download()
+    assert response.status_code == 200
+    original = tmp_path / "original.zip"
+    original.write_bytes(response.content)
+    control = trusted_review(original, "--institutional")
+    assert control.returncode == 0 and "All institutional verification checks passed" in control.stdout
+    with zipfile.ZipFile(original) as archive:
+        entries = {name: archive.read(name) for name in archive.namelist()}
+    receipt = json.loads(entries["brief_verification.json"])
+    variants = [
+        ("claims_verified", receipt["claims_verified"] + 1),
+        ("claims_verified", float(receipt["claims_verified"])),
+        ("errors", ["Incorrectly claimed error"]),
+        ("warnings", ["Incorrectly claimed warning"]),
+    ]
+    edited_receipts = [
+        (key, json.dumps(dict(receipt, **{key: value})))
+        for key, value in variants
+    ]
+    edited_receipts.append(("duplicate", '{"claims_verified":0,' + json.dumps(receipt)[1:]))
+    observed = {}
+    for index, (key, altered) in enumerate(edited_receipts):
+        path = tmp_path / f"altered-{index}.zip"
+        with zipfile.ZipFile(path, "w") as archive:
+            for name, data in entries.items():
+                archive.writestr(name, altered if name == "brief_verification.json" else data)
+        review = trusted_review(path, "--institutional")
+        observed[index] = (
+            review.returncode != 0,
+            key in (review.stdout + review.stderr).lower(),
+            "All institutional verification checks passed" not in review.stdout,
+        )
+
+    duplicate = tmp_path / "duplicate-member.zip"
+    duplicate.write_bytes(response.content)
+    with zipfile.ZipFile(duplicate, "a") as archive:
+        with pytest.warns(UserWarning, match="Duplicate name"):
+            archive.writestr("brief_verification.json", entries["brief_verification.json"])
+    review = trusted_review(duplicate, "--institutional")
+    observed[len(edited_receipts)] = (
+        review.returncode != 0,
+        "duplicate" in (review.stdout + review.stderr).lower(),
+        "All institutional verification checks passed" not in review.stdout,
+    )
+    assert observed == {index: (True, True, True) for index in range(len(edited_receipts) + 1)}
