@@ -17,6 +17,7 @@ from api import app
 from brief_verify import render_canonical_brief
 from case_history import case_history, observation, offline_bundle, verify_packet
 from linkage_assessment import assess_linkage
+from monetary import normalize_monetary
 from watch_capture import frozen_records
 from watch_identity import digest
 from watch_journal import Journal
@@ -333,6 +334,30 @@ def test_duplicate_cancelled_resolver_output():
 
     assert len(offline_bundle(packet)) > 0
     with patch.object(es, "_deduplicate_entities", duplicate_cancelled):
+        result = assess_linkage(packet)
+        response = download(obs)
+        assert not result["coverage"]["invariants_passed"]
+        assert not result["institutional_verification"]["institutional_valid"]
+        assert response.status_code == 422 and response.json()["detail"]["code"] == "financial_population_invalid"
+        with pytest.raises(ValueError, match="population"):
+            offline_bundle(packet, require_institutional_valid=False)
+
+
+def test_resolved_value_must_match_selected_source():
+    obs = release(1, [contract(120, "X")])
+    packet = case_history([obs], known_by=date(5))
+    resolve = es._deduplicate_entities
+
+    def change_resolved_value(*args, **kwargs):
+        resolved, conflicts = resolve(*args, **kwargs)
+        for row in resolved:
+            if row.get("contract_id") == "X":
+                row["value"] = normalize_monetary({"amount": 777, "currency": "GBP"})
+        return resolved, conflicts
+
+    assert assess_linkage(packet)["coverage"]["raw_contract_values"] == {"GBP": "120"}
+    assert download(obs).status_code == 200
+    with patch.object(es, "_deduplicate_entities", change_resolved_value):
         result = assess_linkage(packet)
         response = download(obs)
         assert not result["coverage"]["invariants_passed"]

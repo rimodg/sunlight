@@ -9,6 +9,7 @@ POP-02,case_history.offline_bundle,test_extra_and_duplicate,Reject injected iden
 POP-03,linkage_assessment.assess_linkage,test_conflicting_award_rows,Preserve both conflicting award rows and the independent 100 GBP obligation while denying institutional approval
 POP-04,linkage_assessment.assess_linkage,test_conflicting_contract_rows,Preserve both conflicting contract rows and the independent 100 GBP obligation while denying institutional approval
 POP-05,financial_observation.reconcile,test_duplicate_cancelled_resolver_output,Block duplicate resolver output for a cancelled zero-value contract before issuing a ZIP
+POP-06,financial_observation.reconcile,test_resolved_value_must_match_selected_source,Reject a resolver output of GBP 777 for a selected contract value of GBP 120
 TIME-01,case_history.case_history,test_future_recapture,Future captures cannot rewrite an earlier snapshot
 TIME-02,case_history.case_history,test_capture_conflict,Equal-time conflicting recaptures cannot choose a winner by input order
 TIME-03,brief_verify.render_canonical_brief,test_empty_cutoff,Explicitly report an empty evidence window
