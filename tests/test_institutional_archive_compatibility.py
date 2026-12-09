@@ -14,6 +14,7 @@ from case_history import case_history, observation, offline_bundle
 
 BASELINE = "a763194b427169492897d69c594261c461622c0c"
 PHASE1A = "16a6195e18d6065a19475af42d399c645fbc3b1b"
+PHASE1A_CLOSURE = "e964f5a7e91a80b1e1e1f978ef513db64093a4fc"
 ROOT = Path(__file__).resolve().parents[1]
 MODULES = (
     "case_history.py", "award_finance.py", "evidence_reference.py", "watch_identity.py",
@@ -83,6 +84,83 @@ def legacy_archive(implementation, path, record):
     assert expected.returncode == 0, expected.stdout + expected.stderr
 
 
+def copy_historical_verifier(revision, directory):
+    for name in MODULES:
+        (directory / name).write_bytes(subprocess.check_output(
+            ["git", "show", f"{revision}:code/{name}"], cwd=ROOT,
+        ))
+
+
+@pytest.fixture(scope="module", params=[
+    pytest.param((BASELINE, "sunlight.linkage-assessment.v2"), id="assessment-v2"),
+    pytest.param((PHASE1A, "sunlight.linkage-assessment.v3"), id="assessment-v3"),
+    pytest.param((PHASE1A_CLOSURE, "sunlight.linkage-assessment.v4"), id="assessment-v4"),
+])
+def genuine_historical_archive(request, tmp_path_factory):
+    revision, expected_profile = request.param
+    checkout = tmp_path_factory.mktemp("historical-verifier")
+    copy_historical_verifier(revision, checkout)
+
+    archive = checkout / "genuine.zip"
+    legacy_archive(checkout, archive, release([award("B", 100)], [contract(100)]))
+    with zipfile.ZipFile(archive) as bundle:
+        receipt = json.loads(bundle.read("brief_verification.json"))
+    assert receipt["assessment_version"] == expected_profile
+    assert type(receipt["claims_verified"]) is int and receipt["claims_verified"] > 0
+    assert receipt["verified"] is True and receipt["errors"] == []
+    return archive, receipt
+
+
+def test_trusted_verifier_accepts_unchanged_historical_archive(trusted_verifiers, genuine_historical_archive):
+    _, current = trusted_verifiers
+    archive, _ = genuine_historical_archive
+    verified = verify(current, archive, "--institutional")
+
+    assert verified.returncode == 0, verified.stdout + verified.stderr
+    assert "All institutional verification checks passed" in verified.stdout
+
+
+@pytest.mark.parametrize("edit", [
+    "wrong-count", "noninteger-count", "verified", "errors", "warnings", "missing-warnings",
+])
+def test_trusted_verifier_rechecks_historical_receipt_results(
+    trusted_verifiers, genuine_historical_archive, tmp_path, edit,
+):
+    _, current = trusted_verifiers
+    archive, genuine_receipt = genuine_historical_archive
+    receipt = dict(genuine_receipt)
+    if edit == "wrong-count":
+        receipt["claims_verified"] += 1
+        field = "claims_verified"
+    elif edit == "noninteger-count":
+        receipt["claims_verified"] = float(receipt["claims_verified"])
+        field = "claims_verified"
+    elif edit == "verified":
+        receipt["verified"] = False
+        field = "verified"
+    elif edit == "missing-warnings":
+        del receipt["warnings"]
+        field = "warnings"
+    else:
+        receipt[edit] = ["Altered receipt result"]
+        field = edit
+
+    edited = tmp_path / "altered.zip"
+    with zipfile.ZipFile(archive) as source, zipfile.ZipFile(edited, "w") as target:
+        for entry in source.namelist():
+            contents = (json.dumps(receipt) if entry == "brief_verification.json" else source.read(entry))
+            target.writestr(entry, contents)
+
+    refused = verify(current, edited, "--institutional")
+    output = refused.stdout + refused.stderr
+    assert refused.returncode != 0, output
+    assert "All institutional verification checks passed" not in output
+    if field == "verified":
+        assert "verified" in output or "brief verification failed" in output
+    else:
+        assert field in output
+
+
 @pytest.mark.parametrize(("record", "should_pass"), [
     pytest.param(release([award("B", 100)], [contract(100)]), True, id="clean"),
     pytest.param(release([award("B", 100), award("B", "100.00")],
@@ -149,10 +227,7 @@ def test_phase1a_archives_replay_with_original_amounts_and_current_assurance(tru
     _, current = trusted_verifiers
     prior = tmp_path / "phase1a-verifier"
     prior.mkdir()
-    for name in MODULES:
-        (prior / name).write_bytes(subprocess.check_output(
-            ["git", "show", f"{PHASE1A}:code/{name}"], cwd=ROOT,
-        ))
+    copy_historical_verifier(PHASE1A, prior)
 
     clean = tmp_path / "phase1a-clean.zip"
     legacy_archive(prior, clean, release([award("B", 100)], [contract(100)]))
