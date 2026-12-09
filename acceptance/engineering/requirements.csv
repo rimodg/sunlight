@@ -32,3 +32,4 @@ MONEY-03,api.replay_case_history,test_http_case_history_preserves_exact_amount_t
 WATCH-02,watch_capture.project_page,test_watch_rejects_precision_loss_at_capture,Record a refusal for a published amount that would round while retaining unrelated exact rows
 TIME-09,economic_state.resolve_economic_state,test_partial_financial_publications_carry_and_clear_fields,Carry omitted financial terms with their evidence paths and clear explicit nulls
 TIME-10,economic_state.resolve_economic_state,test_simultaneous_publications_do_not_choose_an_amount,Withhold conflicting simultaneous terms without allowing release identifiers or recapture order to choose a winner
+STATE-01,economic_state.resolve_economic_state,test_only_in_force_statuses_contribute_to_current_totals,Exclude proposed and closed records from current amounts and preserve them in observed totals

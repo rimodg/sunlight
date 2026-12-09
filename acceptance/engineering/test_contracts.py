@@ -800,3 +800,21 @@ def test_simultaneous_publications_do_not_choose_an_amount():
         response = client.post("/cases/history?download=true", json=history_request(observations))
         assert response.status_code == 422
         assert response.json()["detail"]["code"] == "ambiguous_economic_identity"
+
+
+def test_only_in_force_statuses_contribute_to_current_totals():
+    proposed_award = dict(award(60), id="B", status="pending")
+    failed_award = dict(award(30), id="C", status="unsuccessful")
+    proposed_contract = dict(contract(60, "Y"), awardID="B", status="pending")
+    closed_contract = dict(contract(30, "Z"), awardID="C", status="terminated")
+    publication = release(1, [contract(120, "X"), proposed_contract, closed_contract],
+                          [award(), proposed_award, failed_award])
+    packet = case_history([publication])
+    result = assess_linkage(packet)
+    coverage = result["coverage"]
+    assert coverage["raw_award_values"] == coverage["raw_contract_values"] == {"GBP": "120"}
+    assert observed_values(coverage, "contracts") == observed_values(coverage, "awards") == (210, 210, 0)
+    assert coverage["eligible_contract_count"] == coverage["linked_contract_count"] == 1
+    assert coverage["invariants_passed"]
+    text = render_canonical_brief(packet)
+    assert "Current contract obligations: GBP 120" in text and "Observed contract values: GBP 210" in text
