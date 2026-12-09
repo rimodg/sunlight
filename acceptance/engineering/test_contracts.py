@@ -1,9 +1,11 @@
 """Independent synthetic acceptance cases. Expected amounts come from the inputs."""
 import io
+import json
 import subprocess
 import sys
 import zipfile
 from copy import deepcopy
+from decimal import Decimal
 from pathlib import Path
 from unittest.mock import patch
 
@@ -13,8 +15,11 @@ from fastapi.testclient import TestClient
 import economic_state as es
 from api import app
 from brief_verify import render_canonical_brief
-from case_history import case_history, observation, offline_bundle
+from case_history import case_history, observation, offline_bundle, verify_packet
 from linkage_assessment import assess_linkage
+from watch_capture import frozen_records
+from watch_identity import digest
+from watch_journal import Journal
 
 
 def date(day):
@@ -211,3 +216,223 @@ def test_empty_download():
         response = client.post("/cases/history?download=true", json=dict(request, brief=brief))
         assert response.status_code == 422 and "zip" not in response.headers["content-type"]
     assert not assess_linkage(packet)["institutional_verification"]["institutional_valid"]
+
+
+def history_request(observations, **options):
+    return {"source": "independent", "observations": [
+        {"record": item["record"], "captured_at": item["reference"]["captured_at"]}
+        for item in observations], **options}
+
+
+def observed_values(coverage, group):
+    values = coverage["observations"][group]["currencies"]["GBP"]
+    return tuple(Decimal(values[key]) for key in ("gross", "identified", "unidentified"))
+
+
+def conflict_outcome(client, obs, group, identity):
+    packet = case_history([obs])
+    result = assess_linkage(packet)
+    coverage = result["coverage"]
+    brief = render_canonical_brief(packet)
+    request = history_request([obs])
+    diagnostic = client.post("/cases/history", json=request)
+    downloads = [client.post("/cases/history?download=true", json=body)
+                 for body in (request, dict(request, brief=brief))]
+
+    try:
+        offline_bundle(packet)
+    except ValueError as error:
+        denied_by_exporter = any(word in str(error).lower() for word in ("ambig", "conflict"))
+    else:
+        denied_by_exporter = False
+
+    with zipfile.ZipFile(io.BytesIO(offline_bundle(
+            packet, brief=brief, require_institutional_valid=False))) as archive:
+        names = archive.namelist()
+        receipt = (json.loads(archive.read("brief_verification.json"))
+                   if "brief_verification.json" in names else {})
+        diagnostic_bundle = json.loads(archive.read("case.json"))["observations"] == [obs]
+
+    rows = coverage["observations"][group]["occurrences"]
+    conflicts = coverage.get("identity_conflicts", {}).get(group, [])
+    return {
+        "diagnostic": (diagnostic.status_code, diagnostic.json().get("observations") == [obs]),
+        "download_denials": [(response.status_code, response.json()["detail"].get("code"))
+                             if response.status_code == 422 and isinstance(response.json()["detail"], dict)
+                             else (response.status_code, None) for response in downloads],
+        "exporter_denial": denied_by_exporter,
+        "diagnostic_bundle": diagnostic_bundle,
+        "diagnostic_institutional_receipt": receipt.get("verification_level") == "institutional",
+        "diagnostic_verified": receipt.get("verified", False),
+        "institutional_valid": result["institutional_verification"]["institutional_valid"],
+        "statuses": (result["link_status"], result["trace_status"]),
+        "fully_assessable": coverage["fully_assessable"],
+        "invariants_passed": coverage["invariants_passed"],
+        "linked_contracts": coverage["linked_contract_count"],
+        "observed": observed_values(coverage, group),
+        "current": Decimal(coverage[f"raw_{group[:-1]}_values"]["GBP"]),
+        "candidate_occurrences": {(row["evidence"], row["path"], Decimal(row["amount"]))
+                                  for row in rows if row["id"] == identity},
+        "identity_conflicts": [(item["id"], {
+            (row["evidence"], row["path"], Decimal(row["amount"]), row["currency"], row["status"],
+             row.get("award_reference")) for row in item["candidates"]}) for item in conflicts],
+    }
+
+
+def expected_conflict(obs, group, identity, amounts):
+    return {
+        "diagnostic": (200, True),
+        "download_denials": [(422, "ambiguous_economic_identity")] * 2,
+        "exporter_denial": True,
+        "diagnostic_bundle": True,
+        "diagnostic_institutional_receipt": False,
+        "diagnostic_verified": False,
+        "institutional_valid": False,
+        "statuses": ("AMBIGUOUS", "INCOMPLETE"),
+        "fully_assessable": False,
+        "invariants_passed": True,
+        "linked_contracts": 1,
+        "observed": (220, 220, 0),
+        "current": 100,
+        "candidate_occurrences": {(digest(obs), f"/{group}/{i}", amount)
+                                  for i, amount in enumerate(amounts)},
+        "identity_conflicts": [(identity, {
+            (digest(obs), f"/{group}/{i}", amount, "GBP", "active", "A" if group == "contracts" else None)
+            for i, amount in enumerate(amounts)})],
+    }
+
+
+def test_conflicting_award_rows():
+    client = TestClient(app, raise_server_exceptions=False)
+    cases = [(release(1, [dict(contract(100, "X"), awardID="B")],
+                      [award(first), award(second), dict(award(100), id="B")]),
+              (first, second)) for first, second in ((45, 75), (75, 45))]
+    outcomes = [conflict_outcome(client, obs, "awards", "A") for obs, amounts in cases]
+    assert outcomes == [expected_conflict(obs, "awards", "A", amounts) for obs, amounts in cases]
+
+
+def test_conflicting_contract_rows():
+    client = TestClient(app, raise_server_exceptions=False)
+    cases = [(release(1, [contract(first, "X"), contract(second, "X"),
+                         dict(contract(100, "Y"), awardID="B")],
+                      [award(), dict(award(100), id="B")]),
+              (first, second)) for first, second in ((45, 75), (75, 45))]
+    outcomes = [conflict_outcome(client, obs, "contracts", "X") for obs, amounts in cases]
+    assert outcomes == [expected_conflict(obs, "contracts", "X", amounts) for obs, amounts in cases]
+
+
+def test_duplicate_cancelled_resolver_output():
+    obs = release(1, [contract(120, "X"), dict(contract(0, "Z"), status="cancelled")])
+    packet = case_history([obs], known_by=date(5))
+    original = es._deduplicate_entities
+
+    def duplicate_cancelled(*args, **kwargs):
+        resolved, ambiguous = original(*args, **kwargs)
+        duplicated = [deepcopy(row) for row in resolved if row.get("contract_id") == "Z"]
+        return [*resolved, *duplicated], ambiguous
+
+    assert len(offline_bundle(packet)) > 0
+    with patch.object(es, "_deduplicate_entities", duplicate_cancelled):
+        result = assess_linkage(packet)
+        response = download(obs)
+        assert not result["coverage"]["invariants_passed"]
+        assert not result["institutional_verification"]["institutional_valid"]
+        assert response.status_code == 422 and response.json()["detail"]["code"] == "financial_population_invalid"
+        with pytest.raises(ValueError, match="population"):
+            offline_bundle(packet, require_institutional_valid=False)
+
+
+def test_equivalent_rows_repeat_observations_only():
+    obs = release(1, [contract(120, "X"), contract("120.000", "X")],
+                  [award(120), award("120.00")])
+    packet = case_history([obs], known_by=date(5))
+    result = assess_linkage(packet)
+    coverage = result["coverage"]
+    response = download(obs, render_canonical_brief(packet))
+    assert observed_values(coverage, "awards") == observed_values(coverage, "contracts") == (240, 240, 0)
+    assert all(len(coverage["observations"][group]["occurrences"]) == 2 for group in ("awards", "contracts"))
+    assert Decimal(coverage["raw_award_values"]["GBP"]) == Decimal(coverage["raw_contract_values"]["GBP"]) == 120
+    assert coverage["linked_award_count"] == coverage["linked_contract_count"] == 1
+    assert result["link_status"] == "FULLY_LINKED" and result["institutional_verification"]["institutional_valid"]
+    assert response.status_code == 200 and response.headers["content-type"] == "application/zip"
+
+
+def test_selected_recapture_at_both_cutoffs():
+    earlier = release(1, [contract(100, "X")], [award(100)])
+    updated = deepcopy(earlier["record"])
+    updated["date"] = date(3)
+    updated["awards"][0]["value"]["amount"] = 120
+    updated["contracts"][0]["value"]["amount"] = 120
+    recaptured = observation("independent", updated, date(4))
+    identical = observation("independent", earlier["record"], date(4))
+    client = TestClient(app, raise_server_exceptions=False)
+    cases = [(recaptured, {"known_by": date(3)}, earlier, 100),
+             (recaptured, {"known_by": date(4)}, recaptured, 120),
+             (recaptured, {"published_by": date(2)}, earlier, 100),
+             (recaptured, {"published_by": date(3)}, recaptured, 120),
+             (identical, {}, identical, 100), (earlier, {}, earlier, 100)]
+    for second, cutoffs, selected, expected_amount in cases:
+        pair = [second, earlier]
+        packet = case_history(pair, **cutoffs)
+        expected_packet = case_history([selected], **cutoffs)
+        received = client.post("/cases/history", json=history_request(pair, **cutoffs))
+        coverage = assess_linkage(packet)["coverage"]
+        assert packet == expected_packet and packet["observations"] == [selected]
+        assert verify_packet(packet) == verify_packet(expected_packet)
+        assert received.status_code == 200 and received.json() == expected_packet
+        assert observed_values(coverage, "contracts") == (expected_amount, expected_amount, 0)
+        assert Decimal(coverage["raw_contract_values"]["GBP"]) == expected_amount
+
+
+def test_distinct_release_correction_replays_in_both_orders():
+    earlier = release(1, [contract(100, "X")], [award(100)])
+    later = release(2, [contract(120, "X")], [award(120)])
+    client = TestClient(app, raise_server_exceptions=False)
+    expected = case_history([earlier, later])
+    for observations in ([earlier, later], [later, earlier]):
+        packet = case_history(observations)
+        result = assess_linkage(packet)
+        response = client.post("/cases/history", json=history_request(observations))
+        assert packet == expected and verify_packet(packet) == verify_packet(expected)
+        assert response.status_code == 200 and response.json() == expected
+        assert all(observed_values(result["coverage"], group) == (220, 220, 0)
+                   for group in ("awards", "contracts"))
+        assert result["coverage"]["raw_award_values"] == result["coverage"]["raw_contract_values"] == {"GBP": "120"}
+        assert result["link_status"] == "FULLY_LINKED" and result["institutional_verification"]["institutional_valid"]
+
+
+def test_brief_reports_current_observed_and_unknown_contract_values():
+    correction = case_history([release(1, [contract(120, "X")]), release(2, [contract(100, "X")])])
+    split = case_history([valid()])
+    missing = case_history([release(1, [contract(None, "X")])])
+    corrected_brief = render_canonical_brief(correction)
+    split_brief = render_canonical_brief(split)
+    missing_brief = render_canonical_brief(missing)
+    assert "Current contract obligations: GBP 100" in corrected_brief
+    assert "Observed contract values: GBP 220" in corrected_brief
+    assert "Current contract obligations: GBP 120" in split_brief
+    assert "Current contract values unknown: 1" in missing_brief
+    assert assess_linkage(missing)["trace_status"] == "INCOMPLETE"
+
+
+def test_watch_replays_identical_capture_in_verified_journal(tmp_path, monkeypatch):
+    source = {"id": "independent", "adapter": "central_platform", "url": "https://example.invalid/synthetic"}
+    record = release(1, [contract(120, "X")])["record"]
+    page = json.dumps({"version": "1.1", "releases": [record]}).encode()
+    journal = Journal(tmp_path / "journal.sqlite3")
+    try:
+        for day in (1, 4):
+            frozen_records(journal, source, source["url"], date(day), page, "synthetic-policy")
+        assert journal.verify() and len(journal.events(kind="capture")) == 2
+    finally:
+        journal.close()
+
+    monkeypatch.setenv("SUNLIGHT_WATCH_DATA_DIR", str(tmp_path))
+    client = TestClient(app, raise_server_exceptions=False)
+    for cutoff, selected_day in ((date(3), "03-01"), (date(4), "03-04")):
+        response = client.get("/watch-engine/cases/history", params={
+            "source": source["id"], "ocid": record["ocid"], "known_by": cutoff})
+        assert response.status_code == 200
+        packet = response.json()
+        assert len(packet["observations"]) == 1 and selected_day in packet["observations"][0]["reference"]["captured_at"]
+        assert verify_packet(packet)

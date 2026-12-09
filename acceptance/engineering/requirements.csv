@@ -3,11 +3,19 @@ OBS-01,economic_state.resolve_economic_state,test_missing_contract,Separate the 
 OBS-02,economic_state.resolve_economic_state,test_repeated_position,Preserve two unidentified observations at the same index across releases
 OBS-03,economic_state.resolve_economic_state,test_missing_award,Preserve 85 GBP of unidentified awards independently of eligible value
 OBS-04,economic_state.resolve_economic_state,test_republication,Repeated publication increases gross observations only
+OBS-05,economic_state.resolve_economic_state,test_equivalent_rows_repeat_observations_only,Equivalent award and contract rows retain 240 GBP gross and 120 GBP current with a single valid link
 POP-01,linkage_assessment.assess_linkage,test_processing_loss,Reject removed award or contract identities before issuing a ZIP
 POP-02,case_history.offline_bundle,test_extra_and_duplicate,Reject injected identities and duplicate resolver output even in diagnostic mode
+POP-03,linkage_assessment.assess_linkage,test_conflicting_award_rows,Preserve both conflicting award rows and the independent 100 GBP obligation while denying institutional approval
+POP-04,linkage_assessment.assess_linkage,test_conflicting_contract_rows,Preserve both conflicting contract rows and the independent 100 GBP obligation while denying institutional approval
+POP-05,financial_observation.reconcile,test_duplicate_cancelled_resolver_output,Block duplicate resolver output for a cancelled zero-value contract before issuing a ZIP
 TIME-01,case_history.case_history,test_future_recapture,Future captures cannot rewrite an earlier snapshot
 TIME-02,case_history.case_history,test_capture_conflict,Equal-time conflicting recaptures cannot choose a winner by input order
 TIME-03,brief_verify.render_canonical_brief,test_empty_cutoff,Explicitly report an empty evidence window
+TIME-04,case_history.case_history,test_selected_recapture_at_both_cutoffs,Select one capture at inclusive cutoffs and replay changed or repeated captures through HTTP
+TIME-05,case_history.verify_packet,test_distinct_release_correction_replays_in_both_orders,Replay a 100 to 120 GBP correction in both input orders with 220 GBP gross and 120 GBP current
 REPORT-01,brief_verify.render_canonical_brief,test_correction,Do not infer identifier mismatch or currency conversion on correction
+REPORT-02,brief_verify.render_canonical_brief,test_brief_reports_current_observed_and_unknown_contract_values,Report corrected and split current contract obligations independently of observed values and qualify unknown amounts
 ZIP-01,case_history.offline_bundle,test_distributed_review,Shipped code replays a genuine export and rejects a changed brief in isolation
 ZIP-02,linkage_assessment.assess_linkage,test_empty_download,No institutional download with or without a brief when the cutoff excludes all evidence
+WATCH-01,watch_api.watch_case_history,test_watch_replays_identical_capture_in_verified_journal,Keep Watch history readable with one selected release after an identical verified recapture
