@@ -628,3 +628,68 @@ def test_conflict_classification_must_match_selected_source():
             assert response.json()["detail"]["code"] == "financial_population_invalid"
             with pytest.raises(ValueError, match="population"):
                 offline_bundle(packet, require_institutional_valid=False)
+
+
+def test_monetary_totals_are_exact_at_mixed_scales(tmp_path):
+    from decimal import localcontext
+
+    high = "1" + "0" * 50
+    amounts = [high, "0.01", "120.15", "0.01"]
+    observation = release(1, [contract(amount, f"X{i}") for i, amount in enumerate(amounts)],
+                          [award(high)])
+    packet = case_history([observation])
+    expected = Decimal("1" + "0" * 47 + "120.17")
+    expected_brief_text = (
+        "Current contract obligations: GBP 100,000,000,000,000,000,000,000,000,"
+        "000,000,000,000,000,000,000,120.17"
+    )
+
+    with localcontext() as context:
+        context.prec = 3
+        low_precision = assess_linkage(packet)
+        low_precision_brief = render_canonical_brief(packet)
+
+    assessment = assess_linkage(packet)
+    coverage = assessment["coverage"]
+    brief = render_canonical_brief(packet)
+    request = history_request([observation])
+    response = TestClient(app, raise_server_exceptions=False).post(
+        "/cases/history?download=true", json=dict(request, brief=brief))
+    assert Decimal(coverage["raw_contract_values"]["GBP"]) == expected
+    assert observed_values(coverage, "contracts") == (expected, expected, 0)
+    assert coverage["invariants_passed"]
+    assert low_precision == assessment
+    assert low_precision_brief == brief and expected_brief_text in brief
+    assert response.status_code == 200
+    path = tmp_path / "exact.zip"
+    path.write_bytes(response.content)
+    verifier = Path.cwd() / "code" / "case_history.py"
+    replay = subprocess.run(
+        [sys.executable, "-B", str(verifier), str(path), "--institutional"],
+        cwd=tmp_path, env={"PYTHONNOUSERSITE": "1"}, timeout=30, text=True, capture_output=True,
+    )
+    assert replay.returncode == 0 and "All institutional verification checks passed" in replay.stdout
+
+
+def test_invalid_currency_preserves_diagnostic_amount_without_a_partition():
+    outcomes = []
+    for currency in ("UNKNOWN", "gbp", "GBP "):
+        bad = dict(contract(120, "X"), value={"amount": "120", "currency": currency})
+        observation = release(1, [bad, contract(100, "Y")], [award(100)])
+        packet = case_history([observation])
+        assessment = assess_linkage(packet)
+        coverage = assessment["coverage"]
+        row = coverage["observations"]["contracts"]["occurrences"][0]
+        brief = render_canonical_brief(packet)
+        outcomes.append((
+            coverage["raw_contract_values"], coverage["contracts_with_unknown_value"],
+            coverage["fully_assessable"], assessment["trace_status"], coverage["invariants_passed"],
+            observed_values(coverage, "contracts"), row["amount"], row["currency"], row["status"],
+            row["evidence"] == digest(observation), row["path"], currency in coverage["observations"]["contracts"]["currencies"],
+            "Current contract obligations: GBP 100" in brief and "The current figure is a known subtotal." in brief,
+        ))
+
+    assert outcomes == [
+        ({"GBP": "100"}, 1, False, "INCOMPLETE", True, (100, 100, 0), "120", None, "INVALID_CURRENCY",
+         True, "/contracts/0", False, True)
+    ] * 3
