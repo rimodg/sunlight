@@ -461,3 +461,31 @@ def test_watch_replays_identical_capture_in_verified_journal(tmp_path, monkeypat
         packet = response.json()
         assert len(packet["observations"]) == 1 and selected_day in packet["observations"][0]["reference"]["captured_at"]
         assert verify_packet(packet)
+
+
+def test_cross_release_equivalent_awards_are_resolved():
+    awards = release(1, [], [award(120), award("120.00")])
+    contracts = release(2, [contract(120, "X")], [])
+    packet = case_history([contracts, awards])
+    result = assess_linkage(packet)
+    assert result["cross_release_status"] == "RESOLVED"
+    assert result["link_status"] == "FULLY_LINKED" and result["trace_status"] == "COMPLETE"
+    assert result["coverage"]["linked_award_count"] == result["coverage"]["linked_contract_count"] == 1
+    assert result["institutional_verification"]["institutional_valid"]
+
+
+def test_current_amount_uses_publication_instant():
+    earlier = release(1, [contract(120, "X")], [award(120)])["record"]
+    later = release(2, [contract(150, "X")], [award(150)])["record"]
+    earlier = observation("independent", dict(earlier, date="2026-03-02T10:00:00+00:00"), date(3))
+    later = observation("independent", dict(later, date="2026-03-02T09:00:00-05:00"), date(3))
+    before = case_history([later, earlier], published_by="2026-03-02T12:00:00Z")
+    assert before["observations"] == [earlier]
+    assert assess_linkage(before)["coverage"]["raw_contract_values"] == {"GBP": "120"}
+    for observations in ([earlier, later], [later, earlier]):
+        packet = case_history(observations)
+        assert packet["observations"] == [earlier, later]
+        assert verify_packet(packet)
+        coverage = assess_linkage(packet)["coverage"]
+        assert coverage["raw_award_values"] == coverage["raw_contract_values"] == {"GBP": "150"}
+        assert observed_values(coverage, "contracts") == (270, 270, 0)

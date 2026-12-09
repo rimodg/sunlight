@@ -10,11 +10,13 @@ POP-03,linkage_assessment.assess_linkage,test_conflicting_award_rows,Preserve bo
 POP-04,linkage_assessment.assess_linkage,test_conflicting_contract_rows,Preserve both conflicting contract rows and the independent 100 GBP obligation while denying institutional approval
 POP-05,financial_observation.reconcile,test_duplicate_cancelled_resolver_output,Block duplicate resolver output for a cancelled zero-value contract before issuing a ZIP
 POP-06,financial_observation.reconcile,test_resolved_value_must_match_selected_source,Reject a resolver output of GBP 777 for a selected contract value of GBP 120
+LINK-01,linkage_assessment.assess_linkage,test_cross_release_equivalent_awards_are_resolved,Resolve a cross-release link to one award when equivalent award rows record the same obligation
 TIME-01,case_history.case_history,test_future_recapture,Future captures cannot rewrite an earlier snapshot
 TIME-02,case_history.case_history,test_capture_conflict,Equal-time conflicting recaptures cannot choose a winner by input order
 TIME-03,brief_verify.render_canonical_brief,test_empty_cutoff,Explicitly report an empty evidence window
 TIME-04,case_history.case_history,test_selected_recapture_at_both_cutoffs,Select one capture at inclusive cutoffs and replay changed or repeated captures through HTTP
 TIME-05,case_history.verify_packet,test_distinct_release_correction_replays_in_both_orders,Replay a 100 to 120 GBP correction in both input orders with 220 GBP gross and 120 GBP current
+TIME-06,economic_state.resolve_economic_state,test_current_amount_uses_publication_instant,Choose the latest published monetary terms by UTC instant regardless of timestamp offset or input order
 REPORT-01,brief_verify.render_canonical_brief,test_correction,Do not infer identifier mismatch or currency conversion on correction
 REPORT-02,brief_verify.render_canonical_brief,test_brief_reports_current_observed_and_unknown_contract_values,Report corrected and split current contract obligations independently of observed values and qualify unknown amounts
 ZIP-01,case_history.offline_bundle,test_distributed_review,Shipped code replays a genuine export and rejects a changed brief in isolation
