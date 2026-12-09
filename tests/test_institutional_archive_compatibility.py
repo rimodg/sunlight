@@ -13,6 +13,7 @@ from case_history import case_history, observation, offline_bundle
 
 
 BASELINE = "a763194b427169492897d69c594261c461622c0c"
+PHASE1A = "16a6195e18d6065a19475af42d399c645fbc3b1b"
 ROOT = Path(__file__).resolve().parents[1]
 MODULES = (
     "case_history.py", "award_finance.py", "evidence_reference.py", "watch_identity.py",
@@ -142,3 +143,26 @@ def test_diagnostic_archive_preserves_brief_without_institutional_receipt(truste
     institutional = verify(current, path, "--institutional")
     assert institutional.returncode != 0
     assert "ambiguous_economic_identity" in institutional.stdout
+
+
+def test_phase1a_archives_replay_with_original_amounts_and_current_assurance(trusted_verifiers, tmp_path):
+    _, current = trusted_verifiers
+    prior = tmp_path / "phase1a-verifier"
+    prior.mkdir()
+    for name in MODULES:
+        (prior / name).write_bytes(subprocess.check_output(
+            ["git", "show", f"{PHASE1A}:code/{name}"], cwd=ROOT,
+        ))
+
+    clean = tmp_path / "phase1a-clean.zip"
+    legacy_archive(prior, clean, release([award("B", 100)], [contract(100)]))
+    accepted = verify(current, clean, "--institutional")
+    assert accepted.returncode == 0, accepted.stdout + accepted.stderr
+
+    rounded = tmp_path / "phase1a-rounded.zip"
+    disputed = dict(contract("0.01"), id="Y")
+    legacy_archive(prior, rounded, release([award("B", "1e50")], [contract("1e50"), disputed]))
+    replay = verify(current, rounded)
+    assert replay.returncode == 0 and "Brief verified: True" in replay.stdout
+    refused = verify(current, rounded, "--institutional")
+    assert refused.returncode != 0 and "historical_financial_position_changed" in refused.stdout
