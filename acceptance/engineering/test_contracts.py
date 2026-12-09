@@ -693,3 +693,63 @@ def test_invalid_currency_preserves_diagnostic_amount_without_a_partition():
         ({"GBP": "100"}, 1, False, "INCOMPLETE", True, (100, 100, 0), "120", None, "INVALID_CURRENCY",
          True, "/contracts/0", False, True)
     ] * 3
+
+
+def test_http_case_history_preserves_exact_amount_tokens():
+    client = TestClient(app, raise_server_exceptions=False)
+    first = "120.000000000000001"
+    second = "120.000000000000002"
+    observed = release(1, [contract(first, "X"), contract(second, "X")])
+    raw_request = json.dumps(history_request([observed]))
+    lossy_request = raw_request.replace(f'"{first}"', first).replace(f'"{second}"', second)
+    headers = {"content-type": "application/json"}
+    for endpoint in ("/cases/history", "/cases/history?download=true"):
+        response = client.post(endpoint, content=lossy_request, headers=headers)
+        assert response.status_code == 422
+        assert response.json()["detail"]["code"] == "monetary_amount_precision_loss"
+        assert response.json()["detail"]["path"] == "/observations/0/record/contracts/0/value/amount"
+
+    # An award in the same position must also be rejected before retention.
+    award_observation = release(1, [contract(120, "X")], [award(first)])
+    award_body = json.dumps(history_request([award_observation])).replace(f'"{first}"', first)
+    award_response = client.post("/cases/history", content=award_body, headers=headers)
+    assert award_response.status_code == 422
+    assert award_response.json()["detail"]["path"] == "/observations/0/record/awards/0/value/amount"
+
+    diagnostic = client.post("/cases/history", content=raw_request, headers=headers)
+    assert diagnostic.status_code == 200
+    packet = diagnostic.json()
+    assert verify_packet(packet)
+    values = assess_linkage(packet)["coverage"]["identity_conflicts"]["contracts"][0]["candidates"]
+    assert [candidate["amount"] for candidate in values] == [first, second]
+    denied = client.post("/cases/history?download=true", content=raw_request, headers=headers)
+    assert denied.status_code == 422
+    assert denied.json()["detail"]["code"] == "ambiguous_economic_identity"
+
+    # Existing round-trippable JSON numbers keep the exact former retained digest.
+    ordinary = release(1, [contract(120.01, "X")], [award(120.01)])
+    accepted = client.post("/cases/history", json=history_request([ordinary]))
+    assert accepted.status_code == 200
+    assert accepted.json()["observations"][0] == ordinary
+
+
+def test_watch_rejects_precision_loss_at_capture(tmp_path):
+    source = {"id": "independent", "adapter": "central_platform", "url": "https://example.invalid/synthetic"}
+    bad = release(1, [contract("120.000000000000001", "X")])["record"]
+    good = release(2, [contract(100.01, "Y")])["record"]
+    body = json.dumps({"version": "1.1", "releases": [bad, good]})
+    body = body.replace('"120.000000000000001"', '120.000000000000001')
+    journal = Journal(tmp_path / "journal.sqlite3")
+    try:
+        captured, records, _ = frozen_records(journal, source, source["url"], date(3),
+                                               body.encode(), "synthetic-policy")
+        assert journal.verify()
+        projection = journal.capture(captured)["projection"]
+    finally:
+        journal.close()
+    assert projection["received_count"] == 2
+    assert projection["refusals"] == [{
+        "index": 0, "field": "/contracts/0/value/amount", "reason": "monetary_amount_precision_loss",
+    }]
+    assert len(records) == 1
+    assert records[0]["record"]["contracts"][0]["value"] == {"amount": 100.01, "currency": "GBP"}
