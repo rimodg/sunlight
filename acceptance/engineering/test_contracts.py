@@ -950,3 +950,26 @@ def test_trusted_verifier_rejects_altered_receipt_results(tmp_path):
         "All institutional verification checks passed" not in review.stdout,
     )
     assert observed == {index: (True, True, True) for index in range(len(edited_receipts) + 1)}
+
+
+def test_trusted_verifier_refuses_hidden_decimal_change(tmp_path):
+    record = release(1, [contract(120.0, "X")])
+    packet = case_history([record], known_by=date(5))
+    response = download(record, render_canonical_brief(packet))
+    assert response.status_code == 200
+    original = tmp_path / "original.zip"
+    original.write_bytes(response.content)
+    control = trusted_review(original, "--institutional")
+    assert control.returncode == 0 and "All institutional verification checks passed" in control.stdout
+
+    altered = tmp_path / "altered.zip"
+    with zipfile.ZipFile(original) as source, zipfile.ZipFile(altered, "w") as target:
+        for name in source.namelist():
+            data = source.read(name)
+            if name == "case.json":
+                assert b'"amount": 120.0,' in data
+                data = data.replace(b'"amount": 120.0,', b'"amount": 120.000000000000001,', 1)
+            target.writestr(name, data)
+    review = trusted_review(altered, "--institutional")
+    assert review.returncode != 0
+    assert "precision" in review.stdout and "All institutional verification checks passed" not in review.stdout

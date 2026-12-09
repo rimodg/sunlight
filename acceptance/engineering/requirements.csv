@@ -37,3 +37,4 @@ INV-01,linkage_assessment.assess_linkage,test_economic_eligibility_does_not_comp
 INV-02,case_history.offline_bundle,test_download_without_brief_is_replay_only,Preserve an eligible replay download while withholding the institutional receipt
 INV-03,case_history.offline_bundle,test_institutional_receipt_requires_completed_checks,Bind passed checks and actual verified claims to an institutional receipt
 INV-04,case_history._verify_archive,test_trusted_verifier_rejects_altered_receipt_results,Refuse altered or ambiguously encoded receipt data
+INV-05,case_history._verify_archive,test_trusted_verifier_refuses_hidden_decimal_change,Refuse a case monetary number that changes when decoded even when the receipt and stored checksum are untouched
