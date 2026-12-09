@@ -24,3 +24,5 @@ REPORT-02,brief_verify.render_canonical_brief,test_brief_reports_current_observe
 ZIP-01,case_history.offline_bundle,test_distributed_review,Shipped code replays a genuine export and rejects a changed brief in isolation
 ZIP-02,linkage_assessment.assess_linkage,test_empty_download,No institutional download with or without a brief when the cutoff excludes all evidence
 WATCH-01,watch_api.watch_case_history,test_watch_replays_identical_capture_in_verified_journal,Keep Watch history readable with one selected release after an identical verified recapture
+TIME-08,economic_state.resolve_economic_state,test_raw_resolver_and_case_history_share_recapture_selection,Choose the same capture before and after the knowledge cutoff and reject a conflicting capture tie in both entry points
+POP-08,financial_observation.reconcile,test_conflict_classification_must_match_selected_source,Reject a suppressed source conflict even if the replacement row is genuine and all monetary partitions balance

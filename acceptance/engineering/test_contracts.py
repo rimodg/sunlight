@@ -575,3 +575,56 @@ def test_cancellation_preserves_observed_contract_history(tmp_path):
     assert outcomes == [(120, {"GBP": "120"}, 1, 1, False, 200, True, locations[:1]),
                         (240, {}, 0, 0, False, 200, True, locations[:2]),
                         (340, {}, 0, 0, False, 200, True, locations)]
+
+
+def test_raw_resolver_and_case_history_share_recapture_selection():
+    latest = release(1, [contract(150, "X")])
+    earlier = release(1, [contract(120, "X")])
+    latest = observation("independent", latest["record"], date(2))
+    tied = observation("independent", latest["record"], date(1))
+    outcomes = []
+    for captures in ([earlier, latest], [latest, earlier]):
+        for day, expected in ((1, earlier), (2, latest)):
+            state = es.resolve_economic_state(captures, known_by=date(day))
+            packet = case_history(captures, known_by=date(day))
+            view = state.observation_inventory["contracts"]
+            outcomes.append((state.evidence_observations == packet["observations"] == [expected],
+                             Decimal(view["currencies"]["GBP"]["gross"]),
+                             state.contract_partitions["GBP"].eligible_value))
+    assert outcomes == [(True, 120, 120), (True, 150, 150)] * 2
+    for entry in (case_history, es.resolve_economic_state):
+        for captures in ([earlier, tied], [tied, earlier]):
+            with pytest.raises(ValueError, match="Conflicting captures for release r1"):
+                entry(captures, known_by=date(1))
+
+
+def test_conflict_classification_must_match_selected_source():
+    cases = [
+        (release(1, [contract(120, "X")], [award(120), award(150)]), "award_id"),
+        (release(1, [contract(120, "X"), contract(150, "X")]), "contract_id"),
+    ]
+    client = TestClient(app, raise_server_exceptions=False)
+    resolve = es._deduplicate_entities
+    for obs, id_field in cases:
+        packet = case_history([obs])
+        request = history_request([obs])
+        assert assess_linkage(packet)["link_status"] == "AMBIGUOUS"
+        control = client.post("/cases/history?download=true", json=request)
+        assert control.status_code == 422
+        assert control.json()["detail"]["code"] == "ambiguous_economic_identity"
+
+        def suppress_conflict(*args, **kwargs):
+            resolved, conflicts = resolve(*args, **kwargs)
+            if conflicts and id_field in conflicts[0]["candidates"][0]:
+                return [*resolved, conflicts[0]["candidates"][0]], conflicts[1:]
+            return resolved, conflicts
+
+        with patch.object(es, "_deduplicate_entities", suppress_conflict):
+            result = assess_linkage(packet)
+            response = client.post("/cases/history?download=true", json=request)
+            assert not result["coverage"]["invariants_passed"]
+            assert not result["institutional_verification"]["institutional_valid"]
+            assert response.status_code == 422
+            assert response.json()["detail"]["code"] == "financial_population_invalid"
+            with pytest.raises(ValueError, match="population"):
+                offline_bundle(packet, require_institutional_valid=False)
