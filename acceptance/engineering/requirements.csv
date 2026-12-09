@@ -30,3 +30,5 @@ MONEY-01,economic_state.resolve_economic_state,test_monetary_totals_are_exact_at
 MONEY-02,financial_observation.normalize_source_monetary,test_invalid_currency_preserves_diagnostic_amount_without_a_partition,Retain amounts with invalid currency as diagnostic observations without treating them as denominated obligations
 MONEY-03,api.replay_case_history,test_http_case_history_preserves_exact_amount_tokens,Refuse HTTP numeric amounts that would change during retention and preserve exact decimal strings
 WATCH-02,watch_capture.project_page,test_watch_rejects_precision_loss_at_capture,Record a refusal for a published amount that would round while retaining unrelated exact rows
+TIME-09,economic_state.resolve_economic_state,test_partial_financial_publications_carry_and_clear_fields,Carry omitted financial terms with their evidence paths and clear explicit nulls
+TIME-10,economic_state.resolve_economic_state,test_simultaneous_publications_do_not_choose_an_amount,Withhold conflicting simultaneous terms without allowing release identifiers or recapture order to choose a winner

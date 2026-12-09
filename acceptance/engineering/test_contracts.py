@@ -753,3 +753,50 @@ def test_watch_rejects_precision_loss_at_capture(tmp_path):
     }]
     assert len(records) == 1
     assert records[0]["record"]["contracts"][0]["value"] == {"amount": 100.01, "currency": "GBP"}
+
+
+def test_partial_financial_publications_carry_and_clear_fields():
+    opening = release(1, [contract(120, "X")])
+    amendment = release(2, [{"id": "X", "title": "Change only"}], [])
+    correction = release(3, [{"id": "X", "value": {"amount": 150}}], [])
+    removal = release(4, [{"id": "X", "value": None, "awardID": None}], [])
+    observations = [removal, correction, amendment, opening]
+    expected = [(1, 120, 1, "COMPLETE"), (2, 120, 1, "COMPLETE"),
+                (3, 150, 1, "COMPLETE"), (4, None, 0, "INCOMPLETE")]
+    for day, current, linked, trace in expected:
+        packet = case_history(observations, published_by=date(day))
+        result = assess_linkage(packet)
+        view = result["coverage"]
+        assert verify_packet(packet)
+        assert observed_values(view, "contracts") == (120, 120, 0)
+        assert view["raw_contract_values"].get("GBP") == (str(current) if current is not None else None)
+        assert view["linked_contract_count"] == linked and result["trace_status"] == trace
+        if current is not None and day != 1:
+            link = view["financial_links"][0]
+            assert link["contract_term_evidence"]["amount"] == {
+                "evidence": digest(correction if day == 3 else opening), "path": "/contracts/0/value/amount"}
+            assert link["contract_term_evidence"]["currency"] == {
+                "evidence": digest(opening), "path": "/contracts/0/value/currency"}
+            assert link["contract_term_evidence"]["award_reference"] == {
+                "evidence": digest(opening), "path": "/contracts/0/awardID"}
+
+
+def test_simultaneous_publications_do_not_choose_an_amount():
+    first = release(1, [contract(120, "X")])
+    later = dict(release(2, [contract(150, "X")])["record"], date=date(1))
+    second = observation("independent", later, date(2))
+    client = TestClient(app, raise_server_exceptions=False)
+    for observations in ([first, second], [second, first]):
+        before = assess_linkage(case_history(observations, known_by=date(1)))
+        assert before["coverage"]["raw_contract_values"] == {"GBP": "120"}
+        packet = case_history(observations)
+        result = assess_linkage(packet)
+        view = result["coverage"]
+        assert view["invariants_passed"]
+        assert view["raw_contract_values"] == {} and observed_values(view, "contracts") == (270, 270, 0)
+        candidates = view["identity_conflicts"]["contracts"][0]["candidates"]
+        assert {(c["evidence"], c["amount"], c["path"]) for c in candidates} == {
+            (digest(first), "120", "/contracts/0"), (digest(second), "150", "/contracts/0")}
+        response = client.post("/cases/history?download=true", json=history_request(observations))
+        assert response.status_code == 422
+        assert response.json()["detail"]["code"] == "ambiguous_economic_identity"
