@@ -789,31 +789,35 @@ def replay_case_history(request: CaseHistoryRequest, download: bool = False):
     A packet that cannot be replayed identically is rejected.
     If a brief is provided, it is verified against the evidence before return.
     """
-    from financial_observation import PopulationError
-    from case_history import case_history, observation, offline_bundle, verify_packet
     from brief_verify import verify_brief
+    from case_history import BriefVerificationError, case_history, observation, offline_bundle, verify_packet
+    from financial_observation import PopulationError
+    from linkage_assessment import ECONOMIC_IDENTITY_CONFLICT, InstitutionalVerificationError
+
     try:
         evidence = [observation(request.source, row["record"], row.get("captured_at"))
                     for row in request.observations]
         packet = case_history(evidence, published_by=request.published_by, known_by=request.known_by,
                               reviews=request.reviews)
-        
-        # Verify the packet can be replayed identically (regression test for fabricated cases)
-        verify_packet(packet)
-        
-        # Verify brief against evidence if provided
-        if request.brief is not None:
-            brief_result = verify_brief(request.brief, packet)
-            if not brief_result.verified:
-                raise HTTPException(422, f"Brief verification failed: {brief_result.errors}")
-        
         if download:
             from fastapi.responses import Response
             return Response(offline_bundle(packet, brief=request.brief), media_type="application/zip",
                             headers={"Content-Disposition": 'attachment; filename="sunlight-case.zip"'})
+
+        verify_packet(packet)
+        if request.brief is not None:
+            brief_result = verify_brief(request.brief, packet)
+            if not brief_result.verified:
+                raise BriefVerificationError(brief_result.errors)
         return packet
     except PopulationError as exc:
         raise HTTPException(422, detail={"code": "financial_population_invalid"}) from exc
+    except InstitutionalVerificationError as exc:
+        if ECONOMIC_IDENTITY_CONFLICT in exc.failed_conditions:
+            raise HTTPException(422, detail={"code": ECONOMIC_IDENTITY_CONFLICT, "message": str(exc)}) from exc
+        raise HTTPException(422, "Invalid case history input") from exc
+    except BriefVerificationError as exc:
+        raise HTTPException(422, str(exc)) from exc
     except (AttributeError, KeyError, TypeError, ValueError) as exc:
         raise HTTPException(422, "Invalid case history input") from exc
 

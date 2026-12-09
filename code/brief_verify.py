@@ -10,6 +10,8 @@ from typing import Any, Optional
 from watch_identity import digest
 from linkage_assessment import assess_linkage, ASSESSMENT_VERSION, FINANCIAL_COVERAGE_VERSION
 
+LEGACY_RENDERER_VERSION = "sunlight.brief-renderer.v1"
+RENDERER_VERSION = "sunlight.brief-renderer.v2"
 
 # Mapping of new linkage assessment enum values to expected text for brief verification
 LINK_STATUS_TO_EXPECTED = {
@@ -362,7 +364,9 @@ def parse_brief(brief_text: str) -> list[Claim]:
     return claims
 
 
-def verify_claims_against_evidence(claims: list[Claim], case_packet: dict) -> VerificationResult:
+def verify_claims_against_evidence(
+    claims: list[Claim], case_packet: dict, *, assessment_override: dict | None = None
+) -> VerificationResult:
     """Verify extracted claims against the case packet evidence."""
     errors = []
     warnings = []
@@ -371,9 +375,9 @@ def verify_claims_against_evidence(claims: list[Claim], case_packet: dict) -> Ve
     for claim in claims:
         try:
             if claim.claim_type == 'verified_result':
-                verified = _verify_verified_result_claim(claim, case_packet)
+                verified = _verify_verified_result_claim(claim, case_packet, assessment_override)
             elif claim.claim_type == 'financial_link':
-                verified = _verify_financial_link_claim(claim, case_packet)
+                verified = _verify_financial_link_claim(claim, case_packet, assessment_override)
             elif claim.claim_type == 'source_trail':
                 verified = _verify_source_trail_claim(claim, case_packet)
             elif claim.claim_type == 'executive_summary':
@@ -422,14 +426,16 @@ def _normalize_to_raw_enum(value: str) -> str:
     return mappings.get(normalized, normalized)
 
 
-def _verify_verified_result_claim(claim: Claim, case_packet: dict) -> bool:
+def _verify_verified_result_claim(
+    claim: Claim, case_packet: dict, assessment_override: dict | None = None
+) -> bool:
     """Verify a claim from the Verified Result table."""
     subject = claim.subject.lower()
     value = claim.value.lower()
     
     if 'award-contract link' in subject or 'award contract link' in subject:
         # Use core linkage assessment (single source of truth)
-        linkage = assess_linkage(case_packet)
+        linkage = assessment_override if assessment_override is not None else assess_linkage(case_packet)
         actual_link_status = linkage['link_status']
         
         # Normalize claim value to raw enum format for direct comparison
@@ -443,7 +449,7 @@ def _verify_verified_result_claim(claim: Claim, case_packet: dict) -> bool:
     
     elif 'currency' in subject:
         # Use core linkage assessment's currency comparisons (single source of truth)
-        linkage = assess_linkage(case_packet)
+        linkage = assessment_override if assessment_override is not None else assess_linkage(case_packet)
         coverage = linkage.get('coverage', {})
         currency_comparisons = coverage.get('currency_comparisons', [])
         
@@ -506,7 +512,7 @@ def _verify_verified_result_claim(claim: Claim, case_packet: dict) -> bool:
     
     elif 'financial trace' in subject:
         # Use core linkage assessment (single source of truth)
-        linkage = assess_linkage(case_packet)
+        linkage = assessment_override if assessment_override is not None else assess_linkage(case_packet)
         
         if linkage['link_status'] == 'NO_CONTRACT_OBSERVED' or linkage['link_status'] == 'NOT_APPLICABLE':
             return 'not applicable' in value.lower() or 'no contract' in value.lower()
@@ -567,7 +573,9 @@ def _normalize_amount(amount_str: str) -> str:
         return amount_str.lower().replace(',', '').replace(' ', '')
 
 
-def _verify_financial_link_claim(claim: Claim, case_packet: dict) -> bool:
+def _verify_financial_link_claim(
+    claim: Claim, case_packet: dict, assessment_override: dict | None = None
+) -> bool:
     """Verify a claim from the Financial Links section."""
     # Get OCID from first observation for award ID normalization
     ocid = ''
@@ -616,7 +624,7 @@ def _verify_financial_link_claim(claim: Claim, case_packet: dict) -> bool:
         return False
     elif claim.subject == 'cross_release_link':
         # Use core linkage assessment (single source of truth)
-        linkage = assess_linkage(case_packet)
+        linkage = assessment_override if assessment_override is not None else assess_linkage(case_packet)
         actual_cross_release_status = linkage['cross_release_status']
         
         # Normalize claim value to raw enum format for direct comparison
@@ -716,8 +724,26 @@ def _verify_executive_summary_claim(claim: Claim, case_packet: dict) -> bool:
     return False
 
 
-def verify_brief(brief_text: str, case_packet: dict) -> VerificationResult:
+def verify_brief(
+    brief_text: str,
+    case_packet: dict,
+    *,
+    renderer_version: str = RENDERER_VERSION,
+    assessment_override: dict | None = None,
+) -> VerificationResult:
     """Verify a human-readable brief against case evidence."""
+    if renderer_version == RENDERER_VERSION:
+        expected, facts = _financial_brief(case_packet, assessment_override)
+        if not facts:
+            return VerificationResult(False, [], ["Brief contains no verifiable claims"], [])
+        if brief_text.strip() != expected.strip():
+            return VerificationResult(
+                False, [], ["Brief does not match canonical rendering (extra or missing content)"], []
+            )
+        return VerificationResult(True, facts, [], [])
+    if renderer_version != LEGACY_RENDERER_VERSION:
+        return VerificationResult(False, [], [f"Unsupported renderer version {renderer_version}"], [])
+
     claims = parse_brief(brief_text)
     
     # A brief with no verifiable claims cannot be verified
@@ -729,12 +755,11 @@ def verify_brief(brief_text: str, case_packet: dict) -> VerificationResult:
             warnings=[]
         )
     
-    result = verify_claims_against_evidence(claims, case_packet)
+    result = verify_claims_against_evidence(claims, case_packet, assessment_override=assessment_override)
     
     # Additional check: brief must match canonical rendering exactly
     # This ensures no extra content (like appended sentences) is present
-    from case_history import assess_linkage
-    canonical_brief = render_canonical_brief(case_packet)
+    canonical_brief = _render_legacy_brief(case_packet, assessment_override)
     if brief_text.strip() != canonical_brief.strip():
         result.verified = False
         result.errors.append("Brief does not match canonical rendering (extra or missing content)")
@@ -938,7 +963,164 @@ def _detect_source_name(source: str) -> tuple[str, str]:
         return source, source
 
 
-def render_canonical_brief(packet: dict) -> str:
+def render_canonical_brief(
+    packet: dict, *,
+    renderer_version: str = RENDERER_VERSION,
+    assessment_override: dict | None = None,
+) -> str:
+    """Render new financial evidence reports or replay the recorded legacy format."""
+    if renderer_version == RENDERER_VERSION:
+        return _financial_brief(packet, assessment_override)[0]
+    if renderer_version == LEGACY_RENDERER_VERSION:
+        return _render_legacy_brief(packet, assessment_override)
+    raise ValueError(f"Unsupported renderer version {renderer_version}")
+
+
+def _financial_brief(packet: dict, assessment: dict | None = None) -> tuple[str, list[Claim]]:
+    """Render financial claims directly from the assessed state and selected evidence."""
+    observations = packet.get("observations", [])
+    if not observations:
+        return "# Evidence review\n\nNo evidence was available within the selected cutoffs.\n", []
+    linkage = assessment if assessment is not None else assess_linkage(packet)
+    coverage = linkage["coverage"]
+    facts: list[Claim] = []
+    lines = ["# Portable Case Packet — Sunlight Procurement Evidence Review", ""]
+
+    def add_fact(subject, value, field_path):
+        facts.append(Claim(
+            f"CLM-{len(facts) + 1:03d}", subject, "canonical_financial", value,
+            "Selected procurement evidence", field_path, "verified",
+        ))
+
+    def text(value):
+        return " ".join(value.split()) if isinstance(value, str) else ""
+
+    def amounts(values):
+        amounts_by_currency = [
+            f"{code} {Decimal(amount):,f}"
+            if Decimal(amount) != Decimal(amount).to_integral_value()
+            else f"{code} {Decimal(amount):,.0f}"
+            for code, amount in sorted(values.items()) if code != "UNKNOWN"
+        ]
+        return ", ".join(amounts_by_currency) if amounts_by_currency else "No known amount"
+
+    first = observations[0]["record"]
+    ocid = text(first.get("ocid"))
+    lines.extend([f"**Case ID:** {ocid}", ""])
+    add_fact("case_id", ocid, "observations[0].record.ocid")
+    for obs in observations:
+        record = obs["record"]
+        tender = record.get("tender") or {}
+        if not isinstance(tender, dict):
+            continue
+        title = text(tender.get("title"))
+        if title:
+            lines.append(f"**Subject:** Structural verification of {title} ({ocid})")
+            add_fact("procurement_title", title, "record.tender.title")
+            break
+
+    lines.extend(["", "## 1. Financial position", "",
+                  "Current values count resolved obligations. Observed totals sum the known values "
+                  "in selected financial rows, including repeated publications.", ""])
+    inventory = coverage["observations"]
+    for group, singular in (("awards", "award"), ("contracts", "contract")):
+        view = inventory[group]
+        observed_groups = view["currencies"]
+        current = {currency: amount for currency, amount in coverage[f"raw_{singular}_values"].items()
+                   if currency != "UNKNOWN"}
+        for label, values, path in (
+            (f"Current {singular} obligations", current, f"coverage.raw_{singular}_values"),
+            (f"Observed {singular} values", {key: val["gross"] for key, val in observed_groups.items()},
+             f"coverage.observations.{group}.currencies"),
+        ):
+            lines.append(f"- {label}: {amounts(values)}")
+            add_fact(label, values, path)
+
+        unknown = coverage[f"{group}_with_unknown_value"]
+        if unknown:
+            lines.append(f"- Current {singular} values unknown: {unknown}. The current figure is a known subtotal.")
+            add_fact(f"Current {singular} values unknown", unknown, f"coverage.{group}_with_unknown_value")
+        unknown_observations = sum(row["amount"] is None or row["currency"] is None for row in view["occurrences"])
+        if unknown_observations:
+            lines.append(f"- Observed {singular} rows with an unknown amount or currency: {unknown_observations}.")
+            add_fact(f"Observed {singular} rows with unknown values", unknown_observations,
+                     f"coverage.observations.{group}.occurrences")
+
+        if view["unidentified_count"]:
+            lines.append(f"- {group.capitalize()} lacking an identifier: {view['unidentified_count']}.")
+            for currency, values in observed_groups.items():
+                lines.append(f"  - {currency} {values['identified']} identified; {currency} {values['unidentified']} unidentified.")
+            for row in view["occurrences"]:
+                if row["id"] is None:
+                    lines.append(f"  - Missing identifier at {row['path']} in evidence {row['evidence']}.")
+            lines.append(f"  - Current {singular} obligations exclude these unidentified rows.")
+
+        for conflict in coverage.get("identity_conflicts", {}).get(group, []):
+            lines.append(f"- Conflicting {singular} {text(conflict['id'])}. Current value unresolved.")
+            for candidate in conflict["candidates"]:
+                amount = candidate.get("amount")
+                currency = candidate.get("currency")
+                value = f"{currency} {amount}" if amount is not None and currency else "Unknown value"
+                lines.append(f"  - {value} at {candidate['path']} in evidence {candidate['evidence']}.")
+            add_fact(f"Conflicting {singular}", conflict, f"coverage.identity_conflicts.{group}")
+
+    lines.extend(["", "## 2. Assessment", ""])
+    for label, key, detail in (
+        ("Award–contract link", "link_status", "link_desc"),
+        ("Financial Trace", "trace_status", "trace_desc"),
+    ):
+        lines.append(f"- {label}: {linkage[key].replace('_', ' ')} — {linkage[detail]}")
+        add_fact(label, linkage[key], key)
+    if linkage["cross_release_status"] != "NOT_APPLICABLE":
+        lines.append(f"- Cross-release linkage: {linkage['cross_release_status']} — {linkage['cross_release_desc']}.")
+        add_fact("Cross-release linkage", linkage["cross_release_status"], "cross_release_status")
+    for comparison in coverage["currency_comparisons"]:
+        if comparison["status"] == "DIFFERENT_CURRENCY":
+            lines.append(f"- Currency Consistency: **MISMATCH**. The award uses {comparison['award_currency']} "
+                         f"and the contract uses {comparison['contract_currency']}. Financial equivalence is unconfirmed.")
+    award_currencies = set(inventory["awards"]["currencies"])
+    contract_currencies = set(inventory["contracts"]["currencies"])
+    if (award_currencies and contract_currencies and award_currencies != contract_currencies
+            and not any(c["status"] == "DIFFERENT_CURRENCY" for c in coverage["currency_comparisons"])):
+        lines.append("- Currency Consistency: **MISMATCH** in reported currency sets. Equivalence is unconfirmed.")
+    lines.append("- The financial trace describes the selected award-to-contract evidence. "
+                 "Authorization, payment and delivery require separate supporting evidence.")
+
+    lines.extend(["", "## 3. Selected evidence", ""])
+    for obs in observations:
+        ref = obs["reference"]
+        record = obs["record"]
+        identifier = text(ref["identifier"])
+        lines.append(f"- Release **{identifier}** from {text(ref['source'])}. "
+                     f"Published {ref['published_at'] or 'unknown'}, captured {ref['captured_at'] or 'unknown'}. "
+                     f"Retained SHA-256: {ref['retained_sha256']}.")
+        add_fact("retained_release", identifier, "observations[*].reference")
+        buyer = record.get("buyer") or {}
+        parties = record.get("parties") or []
+        names = [text(buyer.get("name"))] if isinstance(buyer, dict) else []
+        names.extend(text(party.get("name")) for party in parties if isinstance(party, dict))
+        for award in record.get("awards") or []:
+            if isinstance(award, dict):
+                names.extend(text(supplier.get("name")) for supplier in award.get("suppliers") or []
+                             if isinstance(supplier, dict))
+        if named := list(dict.fromkeys(name for name in names if name)):
+            lines.append(f"  - Parties named by the publisher: {', '.join(named)}.")
+            add_fact("published_parties", named, "observations[*].record")
+        tender = record.get("tender") or {}
+        if isinstance(tender, dict):
+            if method := text(tender.get("procurementMethod")):
+                label = "Direct award" if method == "direct" else method
+                lines.append(f"  - Published procurement method: {label}.")
+                add_fact("procurement_method", method, "observations[*].record.tender.procurementMethod")
+            basis = tender.get("legalBasis") or {}
+            if isinstance(basis, dict) and text(basis.get("id")):
+                lines.append(f"  - Published legal basis: {text(basis.get('scheme'))} {text(basis['id'])}.")
+                add_fact("published_legal_basis", basis["id"], "observations[*].record.tender.legalBasis")
+
+    return "\n".join(lines) + "\n", facts
+
+
+def _render_legacy_brief(packet: dict, assessment_override: dict | None = None) -> str:
     """Generate the canonical institutional brief from case packet evidence.
     
     This is the single source of truth for the institutional brief.
@@ -951,13 +1133,12 @@ def render_canonical_brief(packet: dict) -> str:
     Returns:
         The canonical brief text in markdown format.
     """
-    from case_history import assess_linkage
     observations = packet.get('observations', [])
     financial_links = packet.get('financial_links', [])
     
     if not observations:
         return "# Evidence review\n\nNo evidence was available within the selected cutoffs.\n"
-    linkage = assess_linkage(packet)
+    linkage = assessment_override if assessment_override is not None else assess_linkage(packet)
     inventory = linkage['coverage']['observations']
     if any(inventory[k]['unidentified_count'] for k in ('awards', 'contracts')):
         lines = ["# Evidence review — incomplete identification", "",

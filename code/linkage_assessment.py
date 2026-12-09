@@ -11,8 +11,11 @@ from collections import defaultdict
 # Set high precision for exact decimal arithmetic
 getcontext().prec = 50
 
-ASSESSMENT_VERSION = 'sunlight.linkage-assessment.v2'
-FINANCIAL_COVERAGE_VERSION = 'sunlight.financial-coverage.v1'
+LEGACY_ASSESSMENT_VERSION = 'sunlight.linkage-assessment.v2'
+LEGACY_FINANCIAL_COVERAGE_VERSION = 'sunlight.financial-coverage.v1'
+ASSESSMENT_VERSION = 'sunlight.linkage-assessment.v3'
+FINANCIAL_COVERAGE_VERSION = 'sunlight.financial-coverage.v2'
+ECONOMIC_IDENTITY_CONFLICT = 'ambiguous_economic_identity'
 
 # Import shared monetary utilities
 from monetary import (
@@ -37,11 +40,27 @@ from economic_state import (
 )
 
 
+class InstitutionalVerificationError(ValueError):
+    """The current assessment does not allow institutional approval."""
+
+    def __init__(self, decision):
+        self.failed_conditions = tuple(decision['failed_conditions'])
+        super().__init__(f"Institutional verification failed: {', '.join(self.failed_conditions)}")
+
+
+def require_institutional_verification(linkage):
+    """Enforce the assessment's decision at an institutional boundary."""
+    decision = linkage['institutional_verification']
+    if not decision['institutional_valid']:
+        raise InstitutionalVerificationError(decision)
+
+
 def _determine_cross_release_status(
     financial_links: List[Dict],
     observations: List[Dict],
     cross_release_unresolved: bool,
-    coverage: Dict
+    *,
+    legacy: bool = False,
 ) -> Tuple[str, str]:
     """Determine cross-release specific status."""
     # Check for cross-release links
@@ -63,7 +82,9 @@ def _determine_cross_release_status(
     has_cross_release_ambiguous = any(fl.get('status') == 'ambiguous' for fl in cross_release_links)
 
     if cross_release_unresolved:
-        return ('UNRESOLVED', 'Cross-release award ID mismatch prevents verifiable chain')
+        if legacy:
+            return ('UNRESOLVED', 'Cross-release award ID mismatch prevents verifiable chain')
+        return ('UNRESOLVED', 'A current contract references an award absent from the selected releases')
 
     if has_cross_release_unresolved:
         return ('UNRESOLVED', 'Cross-release award-contract link unresolved per core financial_links')
@@ -81,6 +102,24 @@ def _determine_cross_release_status(
     return ('NOT_APPLICABLE', 'No cross-release financial links or all within-release')
 
 
+def _historical_cancellations_in_linked(financial_links, observations):
+    from watch_identity import digest
+
+    processes = {digest(obs): obs.get('record', {}).get('ocid', '') for obs in observations}
+    linked = set()
+    cancelled = set()
+    for link in financial_links:
+        contract_id = link.get('contract', {}).get('id')
+        evidence = link.get('contract_evidence')
+        if contract_id and evidence in processes:
+            identity = processes[evidence], contract_id
+            if link.get('status') == 'linked':
+                linked.add(identity)
+            elif link.get('status') == 'cancelled':
+                cancelled.add(identity)
+    return cancelled & linked
+
+
 def _institutional_verification_decision(
     financial_links: List[Dict],
     observations: List[Dict],
@@ -89,6 +128,8 @@ def _institutional_verification_decision(
     brief_verified: bool = True,
     replay_valid: bool = True,
     integrity_valid: bool = True,
+    *,
+    legacy: bool = False,
 ) -> Dict:
     """
     Single authoritative institutional verification decision.
@@ -162,35 +203,13 @@ def _institutional_verification_decision(
     })
     overall_valid = overall_valid and identities_complete
 
-    # 5. Verify that cancelled entities do not contribute to active linked populations
-    cancelled_keys = set()
-    linked_keys = set()
-    for fl in financial_links:
-        status = fl.get('status')
-        if status == 'cancelled':
-            contract = fl.get('contract', {})
-            contract_id = contract.get('id')
-            contract_evidence = fl.get('contract_evidence')
-            if contract_id and contract_evidence:
-                from watch_identity import digest
-                for obs in observations:
-                    if digest(obs) == contract_evidence:
-                        ocid = obs.get('record', {}).get('ocid', '')
-                        cancelled_keys.add((ocid, contract_id))
-                        break
-        elif status == 'linked':
-            contract = fl.get('contract', {})
-            contract_id = contract.get('id')
-            contract_evidence = fl.get('contract_evidence')
-            if contract_id and contract_evidence:
-                from watch_identity import digest
-                for obs in observations:
-                    if digest(obs) == contract_evidence:
-                        ocid = obs.get('record', {}).get('ocid', '')
-                        linked_keys.add((ocid, contract_id))
-                        break
-    
-    cancelled_in_linked = cancelled_keys & linked_keys
+    if legacy:
+        cancelled_in_linked = _historical_cancellations_in_linked(financial_links, observations)
+    else:
+        cancelled_in_linked = [
+            link['contract']['id'] for link in financial_links
+            if link.get('status') == 'linked' and link.get('contract', {}).get('status') == 'cancelled'
+        ]
     conditions.append({
         'condition': 'no_cancelled_in_active_linked',
         'success': len(cancelled_in_linked) == 0,
@@ -198,24 +217,36 @@ def _institutional_verification_decision(
     })
     if cancelled_in_linked:
         overall_valid = False
-    
+
+    if not legacy and any(coverage.get('identity_conflicts', {}).values()):
+        conditions.append({
+            'condition': ECONOMIC_IDENTITY_CONFLICT,
+            'success': False,
+            'diagnostic': 'Retained evidence contains conflicting rows for an economic identity',
+        })
+        overall_valid = False
+
     return {
         'institutional_valid': overall_valid,
         'conditions': conditions,
         'failed_conditions': [c['condition'] for c in conditions if not c['success']],
-        'decision_version': 'sunlight.institutional-verification.v1'
+        'decision_version': ('sunlight.institutional-verification.v1' if legacy
+                             else 'sunlight.institutional-verification.v2'),
     }
 
 
-def assess_linkage(packet: dict) -> dict:
+def assess_linkage(packet: dict, *, legacy: bool = False) -> dict:
     """
     Produce a structured linkage assessment from the case packet.
 
     This is the single authoritative source for award-to-contract linkage conclusions.
     All consumers (renderer, verifier, API, offline replay) must consume this assessment.
 
+    Legacy assessment reconstructs the stored v2 digest and brief. Institutional
+    eligibility always uses the current assessment.
+
     Returns a dict with:
-    - link_status: NOT_APPLICABLE | NO_CONTRACT_OBSERVED | NO_AWARD_OBSERVED | FULLY_LINKED | PARTIALLY_LINKED | UNRESOLVED | AMBIGUOUS | UNASSESSABLE
+    - link_status: NO_CONTRACT_OBSERVED | NO_ELIGIBLE_CONTRACTS | FULLY_LINKED | PARTIALLY_LINKED | UNRESOLVED | AMBIGUOUS
     - link_desc: Human-readable description
     - link_evidence: Evidence string citing core financial_links
     - trace_status: NOT_APPLICABLE | INCOMPLETE | COMPLETE
@@ -237,16 +268,22 @@ def assess_linkage(packet: dict) -> dict:
     economic_state = resolve_economic_state(
         observations,
         published_by=published_by,
-        known_by=known_by
+        known_by=known_by,
+        legacy=legacy,
+    )
+
+    linkage = economic_state_to_linkage_assessment(economic_state)
+    linkage['assessment_version'] = LEGACY_ASSESSMENT_VERSION if legacy else ASSESSMENT_VERSION
+    linkage['financial_coverage_version'] = (
+        LEGACY_FINANCIAL_COVERAGE_VERSION if legacy else FINANCIAL_COVERAGE_VERSION
     )
     
-    # Convert to linkage assessment format for backward compatibility
-    linkage = economic_state_to_linkage_assessment(economic_state)
-    
-    # Determine cross-release status using the authoritative economic state
-    current_financial_links = financial_links  # Already current state from case_history
+    # The packet trace belongs to the archival replay profile. Current claims
+    # and decisions use the resolver's distinct relationships.
+    current_financial_links = financial_links if legacy else linkage['coverage']['financial_links']
+    in_scope = observations if legacy else economic_state.evidence_observations
     cross_release_status, cross_release_desc = _determine_cross_release_status(
-        current_financial_links, observations, economic_state.cross_release_unresolved, linkage['coverage']
+        current_financial_links, in_scope, economic_state.cross_release_unresolved, legacy=legacy
     )
     
     # Update cross-release status in linkage
@@ -256,12 +293,13 @@ def assess_linkage(packet: dict) -> dict:
     # Compute institutional verification decision
     institutional_decision = _institutional_verification_decision(
         financial_links=current_financial_links,
-        observations=observations,
+        observations=in_scope,
         coverage=linkage['coverage'],
         linkage={'link_status': linkage['link_status'], 'trace_status': linkage['trace_status']},
         brief_verified=True,  # Will be verified externally
         replay_valid=True,    # Will be verified externally
         integrity_valid=True, # Will be verified externally
+        legacy=legacy,
     )
     
     linkage['institutional_verification'] = institutional_decision

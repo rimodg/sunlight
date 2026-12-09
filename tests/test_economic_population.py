@@ -483,6 +483,24 @@ def test_multiple_independent_awards_contracts():
     assert len({r.contract.identity for r in state.validated_relationships}) == 2
 
 
+def test_signed_award_values_do_not_produce_coverage_percentage():
+    obs = _obs('ocds-signed-coverage', 'r1', '2026-01-15',
+        awards=[
+            {'id': 'A', 'value': {'amount': 120, 'currency': 'GBP'}},
+            {'id': 'B', 'value': {'amount': -40, 'currency': 'GBP'}},
+        ],
+        contracts=[{'id': 'X', 'awardID': 'A', 'value': {'amount': 120, 'currency': 'GBP'}}])
+
+    state = resolve_economic_state([obs])
+
+    assert state.invariants_passed
+    assert state.award_partitions['GBP'].eligible_value == 80
+    assert state.award_partitions['GBP'].unlinked_unresolved_value == -40
+    assert state.value_coverage['GBP'] == {
+        'numerator': '120', 'denominator': '80', 'ratio': None, 'note': 'signed_values',
+    }
+
+
 def test_cancelled_contract_among_active():
     """Cancelled contract among active contracts."""
     obs = _obs('ocds-r6-2', 'rel-1', '2026-01-15',

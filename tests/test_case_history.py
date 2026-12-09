@@ -281,14 +281,13 @@ def test_brief_verification_rejects_false_claims():
     This is the core acceptance test: genuine evidence + false brief = rejection.
     """
     from case_history import case_history, observation, offline_bundle
-    from brief_verify import verify_brief
+    from brief_verify import render_canonical_brief, verify_brief
     
     # Use the real MLPA case evidence
     real_observations = _real_mlpa_case()
     packet = case_history(real_observations)
     
-    with open('CASE_PACKET.md', 'r') as f:
-        genuine_brief = f.read()
+    genuine_brief = render_canonical_brief(packet)
     
     # Genuine brief should pass
     assert verify_brief(genuine_brief, packet).verified
@@ -327,12 +326,12 @@ def test_brief_verification_rejects_false_claims():
 def test_offline_bundle_verifies_brief():
     """Test that offline_bundle verifies the brief and rejects false ones."""
     from case_history import case_history, observation, offline_bundle
+    from brief_verify import render_canonical_brief
     
     real_observations = _real_mlpa_case()
     packet = case_history(real_observations)
     
-    with open('CASE_PACKET.md', 'r') as f:
-        genuine_brief = f.read()
+    genuine_brief = render_canonical_brief(packet)
     
     # Genuine brief should create valid bundle
     bundle = offline_bundle(packet, brief=genuine_brief)
@@ -351,31 +350,29 @@ def test_offline_bundle_verifies_brief():
 def test_changed_title_rejected():
     """Regression test: changing only the title must be rejected.
     
-    The brief parser extracts the procurement title from the Subject line.
-    Changing only the title to an incorrect value must be rejected.
+    The current canonical brief must bind the title to the selected evidence.
     """
     from case_history import case_history, observation
-    from brief_verify import verify_brief
+    from brief_verify import render_canonical_brief, verify_brief
     
     real_observations = _real_mlpa_case()
     packet = case_history(real_observations)
     
-    with open('CASE_PACKET.md', 'r') as f:
-        genuine_brief = f.read()
+    genuine_brief = render_canonical_brief(packet)
     
     # Verify the genuine brief passes
     assert verify_brief(genuine_brief, packet).verified
     
-    # Change ONLY the title in the Subject line (Section 10 Professional Brief)
-    # The Subject line is: **Subject:** Structural verification of Multiplex (ocds-h6vhtk-07912e)
+    # Change only the title on the subject line.
+    title = real_observations[0]['record']['tender']['title']
     altered_brief = genuine_brief.replace(
-        'Structural verification of Multiplex (ocds-h6vhtk-07912e)',
+        f'Structural verification of {title} (ocds-h6vhtk-07912e)',
         'Structural verification of Purchase of office furniture (ocds-h6vhtk-07912e)'
     )
     
     # Verify the change actually took effect
     assert 'Purchase of office furniture' in altered_brief
-    assert 'Structural verification of Multiplex (ocds-h6vhtk-07912e)' not in altered_brief
+    assert title not in altered_brief
     
     # The rest of the brief should be identical (only one line differs)
     genuine_lines = genuine_brief.split('\n')
@@ -399,13 +396,12 @@ def test_appended_false_sentence_rejected():
     This must now be rejected.
     """
     from case_history import case_history, observation
-    from brief_verify import verify_brief
+    from brief_verify import render_canonical_brief, verify_brief
     
     real_observations = _real_mlpa_case()
     packet = case_history(real_observations)
     
-    with open('CASE_PACKET.md', 'r') as f:
-        genuine_brief = f.read()
+    genuine_brief = render_canonical_brief(packet)
     
     # Append a false payment claim that contradicts the evidence
     false_sentence = "The supplier was paid GBP 240,000 for office furniture."
@@ -499,8 +495,8 @@ def test_canonical_renderer_mlpa_case():
     assert '111036-2026' in brief
     assert 'MRC Holland' in brief
     # Note: 'Netherlands' not in source data (no address field for supplier), so not in brief
-    assert 'intellectual property' in brief.lower()
-    assert 'PA23 Sch.5' in brief
+    assert 'Published legal basis: UKPGA 2023/54' in brief
+    assert 'properly justified' not in brief.lower()
     assert '669,612' in brief
     
     # Verify the brief verifies against its own packet
@@ -527,15 +523,19 @@ def test_synthetic_case_no_mlpa_leakage():
 
 
 def test_brief_must_match_canonical_rendering():
-    """Test that the brief verification compares against a canonical rendering."""
-    from case_history import case_history, observation
-    from brief_verify import verify_brief, render_canonical_brief
+    """The recorded v1 brief remains byte reproducible under trusted legacy replay."""
+    from brief_verify import LEGACY_RENDERER_VERSION, render_canonical_brief, verify_brief
+    from linkage_assessment import assess_linkage
     
     real_observations = _real_mlpa_case()
     packet = case_history(real_observations)
     
     # The canonical renderer should produce the exact expected brief
-    canonical_brief = render_canonical_brief(packet)
+    legacy = {
+        "renderer_version": LEGACY_RENDERER_VERSION,
+        "assessment_override": assess_linkage(packet, legacy=True),
+    }
+    canonical_brief = render_canonical_brief(packet, **legacy)
     
     # The canonical brief should match the genuine brief
     with open('CASE_PACKET.md', 'r') as f:
@@ -545,12 +545,13 @@ def test_brief_must_match_canonical_rendering():
     
     # Any deviation from canonical should be rejected
     altered_brief = genuine_brief.replace('Multiplex', 'Wrong Title')
-    result = verify_brief(altered_brief, packet)
+    assert verify_brief(genuine_brief, packet, **legacy).verified
+    result = verify_brief(altered_brief, packet, **legacy)
     assert not result.verified
     
     # Even adding a sentence should be rejected
     appended = genuine_brief + "\n\nExtra sentence."
-    result = verify_brief(appended, packet)
+    result = verify_brief(appended, packet, **legacy)
     assert not result.verified
 
 
@@ -639,8 +640,8 @@ def test_linkage_within_release_unrelated_update():
     assert linkage['cross_release_status'] == 'NOT_APPLICABLE'
     assert 'No cross-release financial links or all within-release' in linkage['cross_release_desc']
     assert linkage['overall_verdict'] == 'FULLY_LINKED — All award-contract chains established'
-    assert linkage['assessment_version'] == 'sunlight.linkage-assessment.v2'
-    assert linkage['financial_coverage_version'] == 'sunlight.financial-coverage.v1'
+    assert linkage['assessment_version'] == 'sunlight.linkage-assessment.v3'
+    assert linkage['financial_coverage_version'] == 'sunlight.financial-coverage.v2'
     assert 'award_coverage' in linkage['coverage']
     assert linkage['coverage']['award_coverage']['ratio'] == '1'
 
@@ -688,8 +689,8 @@ def test_linkage_cross_release_award_in_r1_contract_in_r2():
     assert linkage['cross_release_status'] == 'RESOLVED'
     assert 'Cross-release' in linkage['cross_release_desc']
     assert linkage['overall_verdict'] == 'FULLY_LINKED — All award-contract chains established'
-    assert linkage['assessment_version'] == 'sunlight.linkage-assessment.v2'
-    assert linkage['financial_coverage_version'] == 'sunlight.financial-coverage.v1'
+    assert linkage['assessment_version'] == 'sunlight.linkage-assessment.v3'
+    assert linkage['financial_coverage_version'] == 'sunlight.financial-coverage.v2'
     assert 'award_coverage' in linkage['coverage']
     assert linkage['coverage']['award_coverage']['ratio'] == '1'
 
@@ -747,7 +748,7 @@ def test_linkage_cross_release_award_id_mismatch():
     assert 'unlinked' in linkage['trace_desc'].lower()
     assert linkage['trace_status'] == 'INCOMPLETE'  # Trace is incomplete when awards are unlinked
     assert '1/2 awards linked' in linkage['overall_verdict'] or 'linked, others unlinked' in linkage['overall_verdict']
-    assert linkage['assessment_version'] == 'sunlight.linkage-assessment.v2'
+    assert linkage['assessment_version'] == 'sunlight.linkage-assessment.v3'
     assert linkage['coverage']['award_coverage']['numerator'] == 1
     assert linkage['coverage']['award_coverage']['denominator'] == 2
 
@@ -778,8 +779,8 @@ def test_linkage_award_without_contract():
     assert linkage['link_status'] == 'NO_CONTRACT_OBSERVED'
     assert linkage['cross_release_status'] == 'NOT_APPLICABLE'
     assert 'No contract observed' in linkage['link_desc']
-    assert linkage['assessment_version'] == 'sunlight.linkage-assessment.v2'
-    assert linkage['financial_coverage_version'] == 'sunlight.financial-coverage.v1'
+    assert linkage['assessment_version'] == 'sunlight.linkage-assessment.v3'
+    assert linkage['financial_coverage_version'] == 'sunlight.financial-coverage.v2'
 
 
 def test_linkage_later_matching_contract():
@@ -824,7 +825,7 @@ def test_linkage_later_matching_contract():
     assert linkage['link_status'] == 'FULLY_LINKED'
     assert linkage['cross_release_status'] == 'RESOLVED'
     assert 'Cross-release' in linkage['cross_release_desc']
-    assert linkage['assessment_version'] == 'sunlight.linkage-assessment.v2'
+    assert linkage['assessment_version'] == 'sunlight.linkage-assessment.v3'
     assert linkage['coverage']['award_coverage']['ratio'] == '1'
 
 
@@ -870,7 +871,7 @@ def test_linkage_earlier_knowledge_cutoff():
     assert linkage['link_status'] == 'FULLY_LINKED'
     assert linkage['link_desc'] == 'All award-contract links resolved'
     assert linkage['cross_release_status'] == 'NOT_APPLICABLE'
-    assert linkage['assessment_version'] == 'sunlight.linkage-assessment.v2'
+    assert linkage['assessment_version'] == 'sunlight.linkage-assessment.v3'
 
 
 def test_linkage_multiple_independent_awards_contracts():
@@ -1483,7 +1484,7 @@ def test_evidence_distribution_preserves_original_evidence():
         
         # The brief_verification.json documents the renderer version used
         bv = json.loads(Path(tmpdir, 'brief_verification.json').read_text())
-        assert bv['renderer_version'] == 'sunlight.brief-renderer.v1', 'Renderer version documented'
+        assert bv['renderer_version'] == 'sunlight.brief-renderer.v2', 'Renderer version documented'
         assert bv['verified'] == True, 'Brief verification documented'
         
         # The README.txt documents the verification procedure
@@ -2484,18 +2485,7 @@ def test_failure_injection_unsupported_assessment_version():
 
 
 def test_failure_injection_duplicate_award_ids_ambiguous():
-    """Failure injection: duplicate award IDs creating ambiguous linkage.
-    
-    Note: Ambiguous linkage is a valid data quality finding, not an accounting invariant failure.
-    The assessment correctly reports AMBIGUOUS, and institutional verification passes because
-    the accounting invariants hold. This test verifies the assessment correctly identifies
-    the ambiguity without failing institutional verification.
-    """
-    import tempfile
-    import subprocess
-    import sys
-    from pathlib import Path
-    
+    """A genuine contradiction is diagnosable and blocks institutional approval."""
     from case_history import case_history, observation, offline_bundle
     from linkage_assessment import assess_linkage
     from brief_verify import render_canonical_brief
@@ -2523,21 +2513,13 @@ def test_failure_injection_duplicate_award_ids_ambiguous():
     packet = case_history([obs1])
     linkage = assess_linkage(packet)
     brief = render_canonical_brief(packet)
-    bundle = offline_bundle(packet, brief=brief)
-    
-    with tempfile.TemporaryDirectory() as tmpdir:
-        bundle_path = Path(tmpdir) / 'bundle.zip'
-        bundle_path.write_bytes(bundle)
-        
-        result = subprocess.run([
-            sys.executable, 'code/case_history.py', str(bundle_path), '--institutional'
-        ], capture_output=True, text=True, cwd=Path(__file__).resolve().parents[1])
-        
-        # Ambiguous is a valid data quality finding, not an accounting failure
-        # Institutional verification should pass (invariants hold)
-        assert result.returncode == 0, 'Ambiguous linkage should not fail institutional verification'
-        assert linkage['link_status'] == 'AMBIGUOUS'
-        assert linkage['institutional_verification']['institutional_valid'] == True
+    assert linkage['link_status'] == 'AMBIGUOUS'
+    assert linkage['coverage']['invariants_passed']
+    assert not linkage['institutional_verification']['institutional_valid']
+    assert 'current value unresolved' in brief.casefold()
+    assert verify_packet(packet) == digest(packet)
+    with pytest.raises(ValueError, match='ambiguous_economic_identity'):
+        offline_bundle(packet, brief=brief)
 
 
 def test_regression_currency_mismatch_gbp_eur_different_amounts():
@@ -3338,7 +3320,7 @@ def test_regression_renderer_monetary_normalization():
     
     packet = case_history([obs1])
     brief = render_canonical_brief(packet)
-    assert '100.50 GBP' in brief
+    assert 'Current contract obligations: GBP 100.50' in brief
     
     # Test with zero amount
     obs2 = observation('test-pub', {
@@ -3360,7 +3342,7 @@ def test_regression_renderer_monetary_normalization():
     packet2 = case_history([obs2])
     brief2 = render_canonical_brief(packet2)
     # Zero should render correctly
-    assert '0 GBP' in brief2
+    assert 'Current contract obligations: GBP 0' in brief2
     
     # Test with missing amount
     obs3 = observation('test-pub', {

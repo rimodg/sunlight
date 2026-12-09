@@ -1,0 +1,144 @@
+"""Check versioned replay with genuine historical and current synthetic archives."""
+import io
+import json
+from pathlib import Path
+import subprocess
+import sys
+import zipfile
+
+import pytest
+
+from brief_verify import render_canonical_brief
+from case_history import case_history, observation, offline_bundle
+
+
+BASELINE = "a763194b427169492897d69c594261c461622c0c"
+ROOT = Path(__file__).resolve().parents[1]
+MODULES = (
+    "case_history.py", "award_finance.py", "evidence_reference.py", "watch_identity.py",
+    "watch_journal.py", "brief_verify.py", "linkage_assessment.py", "monetary.py",
+    "economic_state.py", "financial_observation.py",
+)
+TIMESTAMP = "2026-04-01T12:00:00Z"
+STANDALONE_ENV = {"PYTHONNOUSERSITE": "1"}
+BUILD_LEGACY = """
+import json, sys
+from pathlib import Path
+from brief_verify import render_canonical_brief
+from case_history import case_history, observation, offline_bundle
+
+record = json.load(sys.stdin)
+packet = case_history([observation("independent", record, record["date"])])
+Path(sys.argv[1]).write_bytes(offline_bundle(packet, render_canonical_brief(packet)))
+"""
+
+
+def value(amount):
+    return {"amount": amount, "currency": "GBP"}
+
+
+def award(identifier, amount):
+    return {"id": identifier, "status": "active", "date": TIMESTAMP,
+            "suppliers": [{"id": "S", "name": "Supplier S"}], "value": value(amount)}
+
+
+def contract(amount):
+    return {"id": "X", "awardID": "B", "status": "active", "value": value(amount)}
+
+
+def release(awards, contracts):
+    return {"ocid": "ocds-institutional-compatibility", "id": "r1", "date": TIMESTAMP,
+            "tag": ["award", "contract"], "language": "en", "awards": awards,
+            "contracts": contracts, "buyer": {"id": "R", "name": "Buyer R"},
+            "tender": {"id": "T", "title": "Desks", "procurementMethod": "direct"}}
+
+
+@pytest.fixture(scope="module")
+def trusted_verifiers(tmp_path_factory):
+    baseline = tmp_path_factory.mktemp("baseline-verifier")
+    current = tmp_path_factory.mktemp("current-verifier")
+    for name in MODULES:
+        (baseline / name).write_bytes(subprocess.check_output(
+            ["git", "show", f"{BASELINE}:code/{name}"], cwd=ROOT,
+        ))
+        (current / name).write_bytes((ROOT / "code" / name).read_bytes())
+    return baseline, current
+
+
+def verify(implementation, archive, *flags):
+    return subprocess.run(
+        [sys.executable, "-B", "case_history.py", str(archive), *flags],
+        cwd=implementation, env=STANDALONE_ENV, capture_output=True, text=True, timeout=30,
+    )
+
+
+def legacy_archive(implementation, path, record):
+    result = subprocess.run(
+        [sys.executable, "-B", "-c", BUILD_LEGACY, str(path)], input=json.dumps(record),
+        cwd=implementation, env=STANDALONE_ENV, capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    expected = verify(implementation, path, "--institutional")
+    assert expected.returncode == 0, expected.stdout + expected.stderr
+
+
+@pytest.mark.parametrize(("record", "should_pass"), [
+    pytest.param(release([award("B", 100)], [contract(100)]), True, id="clean"),
+    pytest.param(release([award("B", 100), award("B", "100.00")],
+                         [contract(100), contract("100.000")]), True, id="equivalent-repeats"),
+    pytest.param(release([award("A", 45), award("A", 75), award("B", 100)],
+                         [contract(100)]), False, id="contradictory-award"),
+    pytest.param(release([award("B", 100)], [contract(45), contract(75)]),
+                 False, id="contradictory-contract"),
+])
+def test_trusted_verifier_rechecks_legacy_archive_assurance(trusted_verifiers, tmp_path, record, should_pass):
+    baseline, current = trusted_verifiers
+    path = tmp_path / "legacy.zip"
+    legacy_archive(baseline, path, record)
+
+    result = verify(current, path, "--institutional")
+    if should_pass:
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "All institutional verification checks passed" in result.stdout
+    else:
+        assert result.returncode != 0
+        assert "ambiguous_economic_identity" in result.stdout, result.stdout + result.stderr
+        assert "All institutional verification checks passed" not in result.stdout
+
+
+def test_trusted_verifier_rejects_edited_legacy_assessment_digest(trusted_verifiers, tmp_path):
+    baseline, current = trusted_verifiers
+    original = tmp_path / "legacy.zip"
+    legacy_archive(baseline, original, release([award("B", 100)], [contract(100)]))
+    edited = tmp_path / "edited.zip"
+    with zipfile.ZipFile(original) as source, zipfile.ZipFile(edited, "w") as target:
+        for name in source.namelist():
+            contents = source.read(name)
+            if name == "brief_verification.json":
+                receipt = json.loads(contents)
+                receipt["assessment_sha256"] = "0" * 64
+                contents = json.dumps(receipt)
+            target.writestr(name, contents)
+
+    result = verify(current, edited, "--institutional")
+    assert result.returncode != 0
+    assert "assessment_sha256 mismatch" in result.stdout, result.stdout + result.stderr
+
+
+def test_diagnostic_archive_preserves_brief_without_institutional_receipt(trusted_verifiers, tmp_path):
+    _, current = trusted_verifiers
+    record = release([award("A", 45), award("A", 75), award("B", 100)], [contract(100)])
+    packet = case_history([observation("independent", record, TIMESTAMP)])
+    brief = render_canonical_brief(packet)
+    bundle = offline_bundle(packet, brief, require_institutional_valid=False)
+    with zipfile.ZipFile(io.BytesIO(bundle)) as archive:
+        assert archive.read("CASE_PACKET.md").decode("utf-8") == brief
+        assert "brief_verification.json" not in archive.namelist()
+    path = tmp_path / "diagnostic.zip"
+    path.write_bytes(bundle)
+
+    diagnostic = verify(current, path)
+    assert diagnostic.returncode == 0 and "Brief verified: True" in diagnostic.stdout
+    institutional = verify(current, path, "--institutional")
+    assert institutional.returncode != 0
+    assert "ambiguous_economic_identity" in institutional.stdout
