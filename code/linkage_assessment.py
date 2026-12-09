@@ -15,9 +15,13 @@ LEGACY_ASSESSMENT_VERSION = 'sunlight.linkage-assessment.v2'
 LEGACY_FINANCIAL_COVERAGE_VERSION = 'sunlight.financial-coverage.v1'
 ARCHIVED_ASSESSMENT_VERSION = 'sunlight.linkage-assessment.v3'
 ARCHIVED_FINANCIAL_COVERAGE_VERSION = 'sunlight.financial-coverage.v2'
-ASSESSMENT_VERSION = 'sunlight.linkage-assessment.v4'
+PHASE1A_ASSESSMENT_VERSION = 'sunlight.linkage-assessment.v4'
+ASSESSMENT_VERSION = 'sunlight.linkage-assessment.v5'
 FINANCIAL_COVERAGE_VERSION = 'sunlight.financial-coverage.v3'
 ECONOMIC_IDENTITY_CONFLICT = 'ambiguous_economic_identity'
+REQUIRED_VERIFICATION_CHECKS = (
+    'replay_valid', 'integrity_valid', 'assessment_consistent', 'brief_valid', 'receipt_valid',
+)
 
 # Import shared monetary utilities
 from monetary import (
@@ -50,11 +54,32 @@ class InstitutionalVerificationError(ValueError):
         super().__init__(f"Institutional verification failed: {', '.join(self.failed_conditions)}")
 
 
-def require_institutional_verification(linkage):
-    """Enforce the assessment's decision at an institutional boundary."""
-    decision = linkage['institutional_verification']
-    if not decision['institutional_valid']:
+def require_economic_eligibility(linkage):
+    """Enforce the economic prerequisite for institutional verification."""
+    decision = linkage['economic_eligibility']
+    if not decision['eligible']:
         raise InstitutionalVerificationError(decision)
+
+
+def institutional_verdict(eligibility, results):
+    """Decide from the results of the checks executed for this artifact."""
+    conditions = [{
+        'condition': 'economic_eligibility',
+        'executed': True,
+        'success': eligibility['eligible'] is True,
+    }]
+    for name in REQUIRED_VERIFICATION_CHECKS:
+        result = results.get(name)
+        conditions.append({'condition': name, 'executed': result is not None, 'success': result})
+    failed = [check['condition'] for check in conditions if check['success'] is False]
+    outstanding = [check['condition'] for check in conditions if not check['executed']]
+    return {
+        'decision_version': 'sunlight.institutional-verdict.v1',
+        'institutional_valid': all(check['success'] is True for check in conditions),
+        'conditions': conditions,
+        'failed_conditions': failed,
+        'unexecuted_conditions': outstanding,
+    }
 
 
 def _determine_cross_release_status(
@@ -122,63 +147,25 @@ def _historical_cancellations_in_linked(financial_links, observations):
     return cancelled & linked
 
 
-def _institutional_verification_decision(
+def _economic_eligibility(
     financial_links: List[Dict],
     observations: List[Dict],
     coverage: Dict,
-    linkage: Dict,
-    brief_verified: bool = True,
-    replay_valid: bool = True,
-    integrity_valid: bool = True,
     *,
     legacy: bool = False,
+    archived_decision: bool = False,
 ) -> Dict:
-    """
-    Single authoritative institutional verification decision.
-    
-    Evaluates all mandatory verification conditions:
-    - replay_valid: Case history replay matches original packet
-    - integrity_valid: Cryptographic integrity checks pass
-    - assessment_consistent: Assessment digest matches recomputed assessment
-    - accounting_invariants_passed: All accounting invariants hold
-    - brief_valid: Human-readable brief matches canonical rendering
-    - receipt_valid: Institutional receipt bindings verified
-    
-    Returns a decision dict with explicit success/failure and diagnostics.
-    """
+    """Determine economic eligibility or reproduce the historical hashed projection."""
     conditions = []
-    overall_valid = True
-    
-    # 1. Replay validity
-    conditions.append({
-        'condition': 'replay_valid',
-        'success': replay_valid,
-        'diagnostic': 'Case history replay matches original packet' if replay_valid else 'Case history replay mismatch detected'
-    })
-    if not replay_valid:
-        overall_valid = False
-    
-    # 2. Integrity validity
-    conditions.append({
-        'condition': 'integrity_valid',
-        'success': integrity_valid,
-        'diagnostic': 'Cryptographic integrity checks passed' if integrity_valid else 'Cryptographic integrity verification failed'
-    })
-    if not integrity_valid:
-        overall_valid = False
-    
-    # 3. Assessment consistency (digest match)
-    # This is checked externally in verify_packet/offline verification
-    assessment_consistent = True  # Default, verified externally
-    conditions.append({
-        'condition': 'assessment_consistent',
-        'success': assessment_consistent,
-        'diagnostic': 'Assessment digest matches recomputed assessment' if assessment_consistent else 'Assessment digest mismatch'
-    })
-    if not assessment_consistent:
-        overall_valid = False
-    
-    # 4. Accounting invariants - MANDATORY
+    if archived_decision:
+        conditions.extend(
+            {'condition': name, 'success': True, 'diagnostic': diagnostic}
+            for name, diagnostic in (
+                ('replay_valid', 'Case history replay matches original packet'),
+                ('integrity_valid', 'Cryptographic integrity checks passed'),
+                ('assessment_consistent', 'Assessment digest matches recomputed assessment'),
+            )
+        )
     invariants_passed = coverage.get('invariants_passed', False)
     invariant_errors = coverage.get('invariant_errors', [])
     conditions.append({
@@ -186,15 +173,12 @@ def _institutional_verification_decision(
         'success': invariants_passed,
         'diagnostic': 'All accounting invariants hold' if invariants_passed else f'Accounting invariant violations: {"; ".join(invariant_errors)}'
     })
-    if not invariants_passed:
-        overall_valid = False
      
     conditions.append({
         'condition': 'evidence_in_scope',
         'success': bool(observations),
         'diagnostic': 'Evidence in scope' if observations else 'No evidence in the selected window',
     })
-    overall_valid = overall_valid and bool(observations)
     inventory = coverage.get('observations') or {}
     identities_complete = all(inventory.get(k, {}).get('unidentified_count') == 0
                               for k in ('awards', 'contracts'))
@@ -203,7 +187,6 @@ def _institutional_verification_decision(
         'success': identities_complete,
         'diagnostic': 'All records identified' if identities_complete else 'Unidentified financial observations',
     })
-    overall_valid = overall_valid and identities_complete
 
     if legacy:
         cancelled_in_linked = _historical_cancellations_in_linked(financial_links, observations)
@@ -217,8 +200,6 @@ def _institutional_verification_decision(
         'success': len(cancelled_in_linked) == 0,
         'diagnostic': 'No cancelled entities contribute to active linked populations' if len(cancelled_in_linked) == 0 else f'Cancelled entities incorrectly in linked populations: {cancelled_in_linked}'
     })
-    if cancelled_in_linked:
-        overall_valid = False
 
     if not legacy and any(coverage.get('identity_conflicts', {}).values()):
         conditions.append({
@@ -226,25 +207,27 @@ def _institutional_verification_decision(
             'success': False,
             'diagnostic': 'Retained evidence contains conflicting rows for an economic identity',
         })
-        overall_valid = False
-
+    failed = [c['condition'] for c in conditions if not c['success']]
+    version = 'sunlight.economic-eligibility.v1'
+    if archived_decision:
+        version = 'sunlight.institutional-verification.v1' if legacy else 'sunlight.institutional-verification.v2'
     return {
-        'institutional_valid': overall_valid,
+        'eligible': not failed,
         'conditions': conditions,
-        'failed_conditions': [c['condition'] for c in conditions if not c['success']],
-        'decision_version': ('sunlight.institutional-verification.v1' if legacy
-                             else 'sunlight.institutional-verification.v2'),
+        'failed_conditions': failed,
+        'decision_version': version,
     }
 
 
-def assess_linkage(packet: dict, *, legacy: bool = False, historical: bool = False) -> dict:
+def assess_linkage(packet: dict, *, legacy: bool = False, historical: bool = False,
+                   phase1a_profile: bool = False) -> dict:
     """
     Produce a structured linkage assessment from the case packet.
 
     This is the single authoritative source for award-to-contract linkage conclusions.
     All consumers (renderer, verifier, API, offline replay) must consume this assessment.
 
-    Historical options reconstruct a stored v2 or v3 digest and brief.
+    Historical options reconstruct a stored v2, v3 or v4 digest and brief.
     Institutional eligibility always uses the current assessment.
 
     Returns a dict with:
@@ -280,6 +263,8 @@ def assess_linkage(packet: dict, *, legacy: bool = False, historical: bool = Fal
         versions = LEGACY_ASSESSMENT_VERSION, LEGACY_FINANCIAL_COVERAGE_VERSION
     elif historical:
         versions = ARCHIVED_ASSESSMENT_VERSION, ARCHIVED_FINANCIAL_COVERAGE_VERSION
+    elif phase1a_profile:
+        versions = PHASE1A_ASSESSMENT_VERSION, FINANCIAL_COVERAGE_VERSION
     else:
         versions = ASSESSMENT_VERSION, FINANCIAL_COVERAGE_VERSION
     linkage['assessment_version'], linkage['financial_coverage_version'] = versions
@@ -296,20 +281,24 @@ def assess_linkage(packet: dict, *, legacy: bool = False, historical: bool = Fal
     linkage['cross_release_status'] = cross_release_status
     linkage['cross_release_desc'] = cross_release_desc
     
-    # Compute institutional verification decision
-    institutional_decision = _institutional_verification_decision(
+    archived_decision = legacy or historical or phase1a_profile
+    eligibility = _economic_eligibility(
         financial_links=current_financial_links,
         observations=in_scope,
         coverage=linkage['coverage'],
-        linkage={'link_status': linkage['link_status'], 'trace_status': linkage['trace_status']},
-        brief_verified=True,  # Will be verified externally
-        replay_valid=True,    # Will be verified externally
-        integrity_valid=True, # Will be verified externally
         legacy=legacy,
+        archived_decision=archived_decision,
     )
-    
-    linkage['institutional_verification'] = institutional_decision
-    
+
+    # Earlier linkage callers use this field for economic eligibility.
+    linkage['institutional_verification'] = {
+        'institutional_valid': eligibility['eligible'],
+        **{key: value for key, value in eligibility.items() if key != 'eligible'},
+    }
+    if not archived_decision:
+        linkage['economic_eligibility'] = eligibility
+        linkage['institutional_verdict'] = institutional_verdict(eligibility, {})
+
     return linkage
 
 

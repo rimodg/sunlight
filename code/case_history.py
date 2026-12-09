@@ -11,24 +11,28 @@ import sys
 
 from award_finance import release_finance
 from evidence_reference import evidence_order, evidence_reference, select_evidence
-from watch_identity import digest
+from watch_identity import canonical, digest
 from watch_journal import utc
 from brief_verify import LEGACY_RENDERER_VERSION, RENDERER_VERSION, verify_brief
 from linkage_assessment import (
     ARCHIVED_ASSESSMENT_VERSION, ARCHIVED_FINANCIAL_COVERAGE_VERSION, ASSESSMENT_VERSION,
     FINANCIAL_COVERAGE_VERSION, LEGACY_ASSESSMENT_VERSION,
-    LEGACY_FINANCIAL_COVERAGE_VERSION, assess_linkage, require_institutional_verification,
+    LEGACY_FINANCIAL_COVERAGE_VERSION, PHASE1A_ASSESSMENT_VERSION, InstitutionalVerificationError,
+    assess_linkage, institutional_verdict, require_economic_eligibility,
 )
 from financial_observation import PopulationError
+from monetary import RoundedJSONNumber, checked_json_number
 
 SCHEMA = 'sunlight.case-history.v1'
 RULE = 'reported-award-before-reported-deadline.v1'
 
-RECEIPT_SCHEMA = 'sunlight.institutional-receipt.v1'
-RECEIPT_VERSION = '1.0'
+LEGACY_RECEIPT_PROFILE = ('sunlight.institutional-receipt.v1', '1.0')
+RECEIPT_SCHEMA = 'sunlight.institutional-receipt.v2'
+RECEIPT_VERSION = '2.0'
 ARCHIVE_PROFILES = {
     LEGACY_ASSESSMENT_VERSION: (LEGACY_RENDERER_VERSION, LEGACY_FINANCIAL_COVERAGE_VERSION),
     ARCHIVED_ASSESSMENT_VERSION: (RENDERER_VERSION, ARCHIVED_FINANCIAL_COVERAGE_VERSION),
+    PHASE1A_ASSESSMENT_VERSION: (RENDERER_VERSION, FINANCIAL_COVERAGE_VERSION),
     ASSESSMENT_VERSION: (RENDERER_VERSION, FINANCIAL_COVERAGE_VERSION),
 }
 
@@ -187,7 +191,7 @@ def verify_packet(packet):
     # Strip assessment_version from both for comparison (it's metadata, not part of case history)
     replay_for_compare = {k: v for k, v in replay.items() if k != 'assessment_version'}
     packet_for_compare = {k: v for k, v in packet.items() if k != 'assessment_version'}
-    if replay_for_compare != packet_for_compare:
+    if canonical(replay_for_compare) != canonical(packet_for_compare):
         raise ValueError('Case history replay mismatch')
     return digest(packet)
 
@@ -214,9 +218,8 @@ def _evidence_manifest(packet):
 def offline_bundle(packet, brief: str | None = None, *, require_institutional_valid: bool = True):
     """Package a verified replay and optional canonical brief.
 
-    Institutional export requires the current policy decision. A diagnostic
-    replay can include a brief without an institutional receipt. Accounting
-    population failures prevent export in either mode.
+    A brief and completed verification enable receipt issuance. A diagnostic
+    replay can include a brief. Accounting population failures prevent export.
     """
     packet_with_assessment = dict(packet, assessment_version=ASSESSMENT_VERSION)
     checksum = verify_packet(packet_with_assessment)
@@ -224,39 +227,37 @@ def offline_bundle(packet, brief: str | None = None, *, require_institutional_va
     if not linkage['coverage']['invariants_passed']:
         raise PopulationError('Financial population or accounting invariant failed')
     if require_institutional_valid:
-        require_institutional_verification(linkage)
+        require_economic_eligibility(linkage)
+
+    case_json = json.dumps(packet_with_assessment, indent=2, ensure_ascii=False, allow_nan=False)
+    receipt = None
+    if brief is not None:
+        brief_result = _verify_canonical_brief(brief, packet_with_assessment, RENDERER_VERSION, linkage)
+        if require_institutional_valid:
+            draft = _receipt_fields(packet_with_assessment, checksum, brief, linkage, brief_result)
+            # Validate the exact artifact inputs. Reload the outgoing data and
+            # recompute both replay and assessment independently of the draft.
+            outgoing_packet = _read_json_object(case_json, 'case.json')
+            outgoing_receipt = _read_json_object(json.dumps(draft), 'brief_verification.json')
+            outgoing_brief = brief.encode('utf-8').decode('utf-8')
+            checks = _ExecutedChecks()
+            replayed = checks.run('replay_valid', verify_packet, outgoing_packet)
+            checks.run('integrity_valid', _verify_checksum, replayed, checksum)
+            current = assess_linkage(outgoing_packet)
+            verdict = _complete_verification(
+                outgoing_packet, replayed, outgoing_brief, outgoing_receipt, current, checks, issuing=True,
+            )
+            draft['institutional_verification'] = verdict
+            receipt = json.dumps(draft, indent=2, allow_nan=False)
 
     output = io.BytesIO()
     with zipfile.ZipFile(output, 'w', zipfile.ZIP_DEFLATED) as archive:
-        archive.writestr('case.json', json.dumps(packet_with_assessment, indent=2, ensure_ascii=False))
+        archive.writestr('case.json', case_json)
         archive.writestr('case.sha256', checksum + '\n')
         if brief is not None:
-            brief_result = verify_brief(brief, packet_with_assessment, assessment_override=linkage)
-            if not brief_result.verified:
-                raise BriefVerificationError(brief_result.errors)
             archive.writestr('CASE_PACKET.md', brief)
-            if require_institutional_valid:
-                receipt = {
-                    'receipt_schema': RECEIPT_SCHEMA,
-                    'receipt_version': RECEIPT_VERSION,
-                    'case_schema': SCHEMA,
-                    'case_version': SCHEMA.split('.')[-1],
-                    'renderer_version': RENDERER_VERSION,
-                    'assessment_version': ASSESSMENT_VERSION,
-                    'financial_coverage_version': FINANCIAL_COVERAGE_VERSION,
-                    'packet_sha256': checksum,
-                    'assessment_sha256': digest(linkage),
-                    'brief_sha256': digest(brief),
-                    'evidence_manifest_sha256': digest(_evidence_manifest(packet_with_assessment)),
-                    'verification_level': 'institutional',
-                    'published_by': packet_with_assessment['published_by'],
-                    'known_by': packet_with_assessment['known_by'],
-                    'verified': brief_result.verified,
-                    'claims_verified': len(brief_result.claims),
-                    'errors': brief_result.errors,
-                    'warnings': brief_result.warnings,
-                }
-                archive.writestr('brief_verification.json', json.dumps(receipt, indent=2))
+            if receipt is not None:
+                archive.writestr('brief_verification.json', receipt)
         archive.writestr(
             'README.txt',
             'For evidence replay, run python3 case_history.py case.json and compare the printed digest with case.sha256.\n'
@@ -284,12 +285,18 @@ def _receipt_profile(packet, receipt):
     return assessment_version
 
 
-def _verify_receipt(packet, receipt, checksum, brief, assessment):
-    expected = {
-        'receipt_schema': RECEIPT_SCHEMA,
-        'receipt_version': RECEIPT_VERSION,
+def _receipt_fields(packet, checksum, brief, assessment, brief_result):
+    version = assessment['assessment_version']
+    schema, receipt_version = ((RECEIPT_SCHEMA, RECEIPT_VERSION) if version == ASSESSMENT_VERSION
+                               else LEGACY_RECEIPT_PROFILE)
+    return {
+        'receipt_schema': schema,
+        'receipt_version': receipt_version,
         'case_schema': SCHEMA,
         'case_version': SCHEMA.split('.')[-1],
+        'renderer_version': ARCHIVE_PROFILES[version][0],
+        'assessment_version': version,
+        'financial_coverage_version': ARCHIVE_PROFILES[version][1],
         'packet_sha256': checksum,
         'assessment_sha256': digest(assessment),
         'brief_sha256': digest(brief),
@@ -297,14 +304,28 @@ def _verify_receipt(packet, receipt, checksum, brief, assessment):
         'verification_level': 'institutional',
         'published_by': packet['published_by'],
         'known_by': packet['known_by'],
+        'verified': brief_result.verified,
+        'claims_verified': len(brief_result.claims),
+        'errors': brief_result.errors,
+        'warnings': brief_result.warnings,
     }
+
+
+def _check_receipt_field(receipt, key, expected):
+    if key not in receipt:
+        raise ValueError(f'brief_verification.json missing {key}')
+    if canonical(receipt[key]) != canonical(expected):
+        raise ValueError(f'{key} mismatch in brief_verification.json')
+
+
+def _verify_receipt(receipt, expected, *, expects_verdict):
     for key, value in expected.items():
-        if key not in receipt:
-            raise ValueError(f'brief_verification.json missing {key}')
-        if receipt[key] != value:
-            raise ValueError(f'{key} mismatch in brief_verification.json')
-    if receipt.get('verified') is not True:
-        raise ValueError('brief_verification.json indicates brief verification failed')
+        _check_receipt_field(receipt, key, value)
+    extra = receipt.keys() - expected.keys()
+    if expects_verdict:
+        extra.discard('institutional_verification')
+    if extra:
+        raise ValueError(f'brief_verification.json unexpected fields: {sorted(extra)!r}')
 
 
 def _financial_position(assessment):
@@ -321,22 +342,125 @@ def _financial_position(assessment):
     return positions, tuple(assessment[key] for key in ('link_status', 'trace_status', 'cross_release_status'))
 
 
+class _ExecutedChecks:
+    """Record an outcome only after its production comparison runs."""
+
+    def __init__(self):
+        self.results = {}
+
+    def run(self, name, operation, *args, **kwargs):
+        try:
+            result = operation(*args, **kwargs)
+        except (KeyError, TypeError, ValueError) as error:
+            self.results[name] = False
+            raise ValueError(f'{name}: {error}') from error
+        self.results[name] = True
+        return result
+
+
+def _read_json_object(contents, filename):
+    def unique_keys(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError(f'{filename} has duplicate JSON key {key!r}')
+            result[key] = value
+        return result
+
+    def reject_constant(token):
+        raise ValueError(f'{filename} has an invalid JSON number {token}')
+
+    def verify_number(token):
+        try:
+            number = checked_json_number(token)
+        except ArithmeticError:
+            raise ValueError(f'{filename} has a JSON number outside the supported range') from None
+        if isinstance(number, RoundedJSONNumber):
+            raise ValueError(f'{filename} has a JSON number that loses precision when decoded')
+        return number
+
+    result = json.loads(
+        contents, object_pairs_hook=unique_keys, parse_constant=reject_constant, parse_float=verify_number,
+    )
+    if not isinstance(result, dict):
+        raise ValueError(f'{filename} is malformed')
+    return result
+
+
+def _verify_checksum(checksum, reference):
+    if reference.strip() != checksum:
+        raise ValueError('case.sha256 mismatch')
+
+
+def _assessment_for_profile(packet, version, current=None):
+    if version == ASSESSMENT_VERSION:
+        return current if current is not None else assess_linkage(packet)
+    return assess_linkage(
+        packet,
+        legacy=version == LEGACY_ASSESSMENT_VERSION,
+        historical=version == ARCHIVED_ASSESSMENT_VERSION,
+        phase1a_profile=version == PHASE1A_ASSESSMENT_VERSION,
+    )
+
+
+def _verify_assessment(packet, receipt, current):
+    version = _receipt_profile(packet, receipt)
+    assessment = _assessment_for_profile(packet, version, current)
+    _check_receipt_field(receipt, 'assessment_sha256', digest(assessment))
+    if (version == ARCHIVED_ASSESSMENT_VERSION and
+            _financial_position(assessment) != _financial_position(current)):
+        raise ValueError('historical_financial_position_changed')
+    return assessment
+
+
+def _verify_canonical_brief(brief, packet, renderer, assessment):
+    result = verify_brief(brief, packet, renderer_version=renderer, assessment_override=assessment)
+    if not result.verified:
+        raise BriefVerificationError(result.errors)
+    return result
+
+
+def _complete_verification(packet, checksum, brief, receipt, current, checks, *, issuing=False):
+    # Hash the deterministic assessment. The artifact-specific verdict is
+    # carried by the receipt after the underlying bindings have been checked.
+    assessment = checks.run('assessment_consistent', _verify_assessment, packet, receipt, current)
+    version = assessment['assessment_version']
+    result = checks.run(
+        'brief_valid', _verify_canonical_brief, brief, packet, ARCHIVE_PROFILES[version][0], assessment,
+    )
+    expected = _receipt_fields(packet, checksum, brief, assessment, result)
+    has_verdict = version == ASSESSMENT_VERSION and not issuing
+    checks.run('receipt_valid', _verify_receipt, receipt, expected, expects_verdict=has_verdict)
+
+    verdict = institutional_verdict(current['economic_eligibility'], checks.results)
+    if has_verdict:
+        checks.run('receipt_valid', _check_receipt_field, receipt, 'institutional_verification', verdict)
+    if not verdict['institutional_valid']:
+        raise InstitutionalVerificationError(verdict)
+    return verdict
+
+
 def _verify_archive(path, *, institutional, require_brief):
     with zipfile.ZipFile(path) as archive:
-        entries = set(archive.namelist())
-        packet = json.loads(archive.read('case.json'))
-        checksum = verify_packet(packet)
+        entries = {}
+        for member in archive.infolist():
+            if member.filename in ('case.json', 'case.sha256', 'CASE_PACKET.md', 'brief_verification.json'):
+                if member.filename in entries:
+                    raise ValueError(f'Bundle has duplicate member {member.filename}')
+                entries[member.filename] = member
+        packet = _read_json_object(archive.read(entries['case.json']), 'case.json')
+        checks = _ExecutedChecks()
+        checksum = checks.run('replay_valid', verify_packet, packet)
         if 'case.sha256' not in entries:
             raise ValueError('case.sha256 missing from bundle')
-        if archive.read('case.sha256').decode('utf-8').strip() != checksum:
-            raise ValueError('case.sha256 mismatch')
+        checks.run('integrity_valid', _verify_checksum, checksum,
+                   archive.read(entries['case.sha256']).decode('utf-8'))
         print(f'Case replay verified: {checksum}')
         print(f'Checksum verified: {checksum}')
 
-        current = None
         if institutional:
             current = assess_linkage(packet)
-            require_institutional_verification(current)
+            require_economic_eligibility(current)
 
         if 'CASE_PACKET.md' not in entries:
             if institutional or require_brief:
@@ -344,44 +468,33 @@ def _verify_archive(path, *, institutional, require_brief):
             print('No brief found in bundle')
             return
 
-        receipt = None
+        brief = archive.read(entries['CASE_PACKET.md']).decode('utf-8')
         if institutional or require_brief:
             if 'brief_verification.json' not in entries:
                 raise ValueError('brief_verification.json required but not found in bundle')
-            receipt = json.loads(archive.read('brief_verification.json'))
-            if not isinstance(receipt, dict):
-                raise ValueError('brief_verification.json is malformed')
+            receipt = _read_json_object(archive.read(entries['brief_verification.json']),
+                                        'brief_verification.json')
+            if institutional:
+                _complete_verification(packet, checksum, brief, receipt, current, checks)
+                print('Brief verified: True')
+                print('All institutional verification checks passed')
+                return
             version = _receipt_profile(packet, receipt)
         else:
             version = packet.get('assessment_version', ASSESSMENT_VERSION)
             if version not in ARCHIVE_PROFILES:
                 raise ValueError(f'unsupported assessment_version: {version}')
 
-        # Current policy controls approval. The historical assessment only
-        # reconstructs the bytes a legacy receipt and brief originally bound.
         renderer = ARCHIVE_PROFILES[version][0]
-        archived_assessment = (
-            current if version == ASSESSMENT_VERSION else assess_linkage(
-                packet, legacy=version == LEGACY_ASSESSMENT_VERSION,
-                historical=version == ARCHIVED_ASSESSMENT_VERSION,
-            )
-        )
-        brief = archive.read('CASE_PACKET.md').decode('utf-8')
+        assessment = _assessment_for_profile(packet, version)
         brief_result = verify_brief(
-            brief, packet, renderer_version=renderer, assessment_override=archived_assessment,
+            brief, packet, renderer_version=renderer, assessment_override=assessment,
         )
         print(f'Brief verified: {brief_result.verified}')
         if not brief_result.verified:
-            if institutional or require_brief:
+            if require_brief:
                 raise BriefVerificationError(brief_result.errors)
             print(f'Errors: {brief_result.errors}')
-
-        if institutional:
-            _verify_receipt(packet, receipt, checksum, brief, archived_assessment)
-            if (version == ARCHIVED_ASSESSMENT_VERSION and
-                    _financial_position(archived_assessment) != _financial_position(current)):
-                raise ValueError('historical_financial_position_changed')
-            print('All institutional verification checks passed')
 
 
 def main():
@@ -401,7 +514,7 @@ def main():
                   'Bare case.json is not supported for institutional review.', file=sys.stderr)
             return 1
         else:
-            print(verify_packet(json.loads(args.packet.read_text())))
+            print(verify_packet(_read_json_object(args.packet.read_text(), 'case.json')))
     except (KeyError, OSError, TypeError, ValueError, zipfile.BadZipFile) as error:
         print(f'ERROR: {error}')
         return 1

@@ -1,0 +1,44 @@
+# Phase 1B institutional verification
+
+Economic eligibility comes from the Phase 1A linkage assessment.
+The assessment exposes it as `economic_eligibility.eligible`.
+The older linkage field `institutional_verification.institutional_valid`
+continues to report economic eligibility for existing callers.
+Use `institutional_verdict` to read the verification outcome.
+At assessment time, the artifact checks are unexecuted.
+
+| Required check | Evidence checked at issuance and offline |
+| --- | --- |
+| Replay | Selected observations reproduce the case packet with the same values and types. |
+| Integrity | The replayed packet digest matches the checksum for the packet. |
+| Assessment | The supported assessment profile produces the digest bound by the receipt. |
+| Brief | The canonical renderer and verifier reproduce the brief and its verified claims. |
+| Receipt | The receipt binds the packet, assessment, brief, selected evidence, cutoffs and recomputed claim results. |
+
+Institutional approval requires economic eligibility and a pass for every
+check. Receipt 2.0 records the completed verdict. The trusted verifier
+computes that verdict from the archive and compares it with the recorded
+one. A replay download without a brief carries only the evidence packet
+and checksum as verification inputs.
+
+Run the verifier from a separately trusted Sunlight checkout.
+
+```sh
+python code/case_history.py case.zip --institutional
+```
+
+The default mode checks replay and checksum and reports the result of
+checking a brief when present. The `--require-brief` mode requires a brief
+and its receipt metadata and checks the canonical brief with the declared
+profile. Full receipt and verdict checks run in `--institutional` mode.
+
+Current assessment v5 uses receipt 2.0. The verifier reconstructs the
+original assessment for supported v2, v3 and v4 archives using receipt
+1.0, and applies current eligibility. In all supported receipt versions,
+verified claim counts, errors and warnings must match the verifier's
+results. Input decoding refuses ambiguous duplicate archive members,
+duplicate JSON keys and numeric values that would change during decoding.
+
+These checks establish internal consistency against the supplied case and
+receipt. Establishing publisher origin needs independent provenance.
+A separately trusted digest can detect replacement of the entire archive.
