@@ -489,3 +489,41 @@ def test_current_amount_uses_publication_instant():
         coverage = assess_linkage(packet)["coverage"]
         assert coverage["raw_award_values"] == coverage["raw_contract_values"] == {"GBP": "150"}
         assert observed_values(coverage, "contracts") == (270, 270, 0)
+
+
+def test_cancellation_preserves_observed_contract_history(tmp_path):
+    active = release(1, [contract(120, "X")])
+    cancelled = release(2, [dict(contract(120, "X"), status="cancelled")], [])
+    amount_only = contract(100, "X")
+    del amount_only["status"]
+    corrected = release(3, [amount_only], [])
+    observations = [corrected, cancelled, active]
+    client = TestClient(app, raise_server_exceptions=False)
+    verifier = Path.cwd() / "code" / "case_history.py"
+    outcomes = []
+    for day in (1, 2, 3):
+        cutoff = {"known_by": date(day)}
+        packet = case_history(observations, **cutoff)
+        result = assess_linkage(packet)
+        coverage = result["coverage"]
+        brief = render_canonical_brief(packet)
+        request = history_request(observations, **cutoff)
+        download = client.post("/cases/history?download=true", json=dict(request, brief=brief))
+        verified = False
+        if download.status_code == 200:
+            bundle = tmp_path / f"day-{day}.zip"
+            bundle.write_bytes(download.content)
+            replay = subprocess.run([sys.executable, "-B", str(verifier), str(bundle), "--institutional"],
+                                    cwd=tmp_path, env={"PYTHONNOUSERSITE": "1"}, timeout=30,
+                                    text=True, capture_output=True)
+            verified = replay.returncode == 0 and "All institutional verification checks passed" in replay.stdout
+        rows = coverage["observations"]["contracts"]["occurrences"]
+        outcomes.append((observed_values(coverage, "contracts")[0], coverage["raw_contract_values"],
+                         coverage["eligible_contract_count"], coverage["linked_contract_count"],
+                         result["link_status"] == "NO_CONTRACT_OBSERVED", download.status_code, verified,
+                         [(row["evidence"], row["path"]) for row in rows]))
+
+    locations = [(digest(obs), "/contracts/0") for obs in (active, cancelled, corrected)]
+    assert outcomes == [(120, {"GBP": "120"}, 1, 1, False, 200, True, locations[:1]),
+                        (240, {}, 0, 0, False, 200, True, locations[:2]),
+                        (340, {}, 0, 0, False, 200, True, locations)]
