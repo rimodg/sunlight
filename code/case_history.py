@@ -1,6 +1,7 @@
 """Offline replay of publisher-scoped procurement evidence."""
 from collections import defaultdict
 from datetime import date
+from decimal import Decimal
 from pathlib import Path
 from itertools import groupby
 import json
@@ -9,12 +10,13 @@ import zipfile
 import sys
 
 from award_finance import release_finance
-from evidence_reference import evidence_reference
+from evidence_reference import evidence_order, evidence_reference, select_evidence
 from watch_identity import digest
 from watch_journal import utc
 from brief_verify import LEGACY_RENDERER_VERSION, RENDERER_VERSION, verify_brief
 from linkage_assessment import (
-    ASSESSMENT_VERSION, FINANCIAL_COVERAGE_VERSION, LEGACY_ASSESSMENT_VERSION,
+    ARCHIVED_ASSESSMENT_VERSION, ARCHIVED_FINANCIAL_COVERAGE_VERSION, ASSESSMENT_VERSION,
+    FINANCIAL_COVERAGE_VERSION, LEGACY_ASSESSMENT_VERSION,
     LEGACY_FINANCIAL_COVERAGE_VERSION, assess_linkage, require_institutional_verification,
 )
 from financial_observation import PopulationError
@@ -26,6 +28,7 @@ RECEIPT_SCHEMA = 'sunlight.institutional-receipt.v1'
 RECEIPT_VERSION = '1.0'
 ARCHIVE_PROFILES = {
     LEGACY_ASSESSMENT_VERSION: (LEGACY_RENDERER_VERSION, LEGACY_FINANCIAL_COVERAGE_VERSION),
+    ARCHIVED_ASSESSMENT_VERSION: (RENDERER_VERSION, ARCHIVED_FINANCIAL_COVERAGE_VERSION),
     ASSESSMENT_VERSION: (RENDERER_VERSION, FINANCIAL_COVERAGE_VERSION),
 }
 
@@ -39,56 +42,10 @@ def observation(source, record, captured_at, *, retention='canonical_record', or
 
 def case_history(observations, *, published_by=None, known_by=None, reviews=()):
     """Replay one source/process. A missing clock cannot satisfy a cutoff on that clock."""
-    for limit in (published_by, known_by):
-        if limit is not None:
-            utc(limit)
-    # Group observations by release identifier to handle duplicate publications
-    release_groups = defaultdict(list)
-    scope = None
-    for item in observations:
-        record, ref = item['record'], item['reference']
-        if ref['schema'] != 'sunlight.evidence-reference.v1' or ref['retained_sha256'] != digest(record):
-            raise ValueError('Retained evidence mismatch')
-        if ref['published_at'] != record.get('date') or ref['identifier'] != record.get('id'):
-            raise ValueError('Release metadata mismatch')
-        identity = (ref['source'], record['ocid'])
-        if not all(isinstance(v, str) and v.strip() for v in identity) or scope and scope != identity:
-            raise ValueError('Expected one publisher namespace and contracting process')
-        scope = identity
-        release_id = ref['identifier']
-        release_groups[release_id].append(item)
-    
-    # First apply cutoffs to all observations, THEN deduplicate among those that pass
-    # This ensures earlier valid observations aren't discarded because a later recapture fails the cutoff
-    timeline = {}
-    for release_id, items in release_groups.items():
-        # First filter items by cutoffs
-        cutoff_items = []
-        for item in items:
-            record, ref = item['record'], item['reference']
-            clocks = (ref['published_at'], ref['captured_at'])
-            if any(limit and (not value or utc(value) > utc(limit))
-                   for value, limit in zip(clocks, (published_by, known_by))):
-                continue
-            cutoff_items.append(item)
-        
-        # Among items that pass cutoffs, keep the latest captured_at
-        if cutoff_items:
-            def captured(item):
-                value = item['reference']['captured_at']
-                return utc(value) if value else ''
-            latest = max(map(captured, cutoff_items))
-            winners = [item for item in cutoff_items if captured(item) == latest]
-            if len({item['reference']['retained_sha256'] for item in winners}) != 1:
-                raise ValueError(f'Conflicting captures for release {release_id}')
-            latest_item = min(winners, key=digest)
-            record, ref = latest_item['record'], latest_item['reference']
-            timeline[digest(latest_item)] = latest_item
+    _, timeline = select_evidence(observations, published_by=published_by, known_by=known_by)
 
     def order(key):
-        ref = timeline[key]['reference']
-        return (utc(ref['published_at']) if ref['published_at'] else '',
-                utc(ref['captured_at']) if ref['captured_at'] else '', key)
+        return evidence_order(timeline[key], key)
 
     versions = sorted(timeline, key=order)
     findings, changes = _timing_history(timeline, versions, order)
@@ -324,7 +281,7 @@ def _receipt_profile(packet, receipt):
         raise ValueError('assessment_version mismatch between packet and receipt')
     if (renderer_version, coverage_version) != ARCHIVE_PROFILES[assessment_version]:
         raise ValueError('renderer_version or financial_coverage_version incompatible with assessment_version')
-    return renderer_version, assessment_version == LEGACY_ASSESSMENT_VERSION
+    return assessment_version
 
 
 def _verify_receipt(packet, receipt, checksum, brief, assessment):
@@ -348,6 +305,20 @@ def _verify_receipt(packet, receipt, checksum, brief, assessment):
             raise ValueError(f'{key} mismatch in brief_verification.json')
     if receipt.get('verified') is not True:
         raise ValueError('brief_verification.json indicates brief verification failed')
+
+
+def _financial_position(assessment):
+    coverage = assessment['coverage']
+    positions = [
+        (
+            {currency: Decimal(value) for currency, value in coverage[f'raw_{name}_values'].items()},
+            {currency: tuple(Decimal(values[key]) for key in ('gross', 'identified', 'unidentified'))
+             for currency, values in coverage['observations'][f'{name}s']['currencies'].items()},
+            coverage[f'{name}s_with_unknown_value'],
+        )
+        for name in ('award', 'contract')
+    ]
+    return positions, tuple(assessment[key] for key in ('link_status', 'trace_status', 'cross_release_status'))
 
 
 def _verify_archive(path, *, institutional, require_brief):
@@ -380,14 +351,21 @@ def _verify_archive(path, *, institutional, require_brief):
             receipt = json.loads(archive.read('brief_verification.json'))
             if not isinstance(receipt, dict):
                 raise ValueError('brief_verification.json is malformed')
-            renderer, legacy = _receipt_profile(packet, receipt)
+            version = _receipt_profile(packet, receipt)
         else:
-            legacy = packet.get('assessment_version') == LEGACY_ASSESSMENT_VERSION
-            renderer = LEGACY_RENDERER_VERSION if legacy else RENDERER_VERSION
+            version = packet.get('assessment_version', ASSESSMENT_VERSION)
+            if version not in ARCHIVE_PROFILES:
+                raise ValueError(f'unsupported assessment_version: {version}')
 
         # Current policy controls approval. The historical assessment only
         # reconstructs the bytes a legacy receipt and brief originally bound.
-        archived_assessment = assess_linkage(packet, legacy=True) if legacy else current
+        renderer = ARCHIVE_PROFILES[version][0]
+        archived_assessment = (
+            current if version == ASSESSMENT_VERSION else assess_linkage(
+                packet, legacy=version == LEGACY_ASSESSMENT_VERSION,
+                historical=version == ARCHIVED_ASSESSMENT_VERSION,
+            )
+        )
         brief = archive.read('CASE_PACKET.md').decode('utf-8')
         brief_result = verify_brief(
             brief, packet, renderer_version=renderer, assessment_override=archived_assessment,
@@ -400,6 +378,9 @@ def _verify_archive(path, *, institutional, require_brief):
 
         if institutional:
             _verify_receipt(packet, receipt, checksum, brief, archived_assessment)
+            if (version == ARCHIVED_ASSESSMENT_VERSION and
+                    _financial_position(archived_assessment) != _financial_position(current)):
+                raise ValueError('historical_financial_position_changed')
             print('All institutional verification checks passed')
 
 

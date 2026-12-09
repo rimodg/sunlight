@@ -45,7 +45,7 @@ from pathlib import Path
 from datetime import date, datetime, timezone
 from typing import Optional, List, Dict, Any
 
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -781,7 +781,36 @@ class CaseHistoryRequest(BaseModel):
     brief: Optional[str] = Field(default=None, description="Optional human-readable brief to verify against evidence")
 
 
-@app.post("/cases/history")
+async def _verify_case_amount_tokens(request: Request):
+    import json
+
+    from monetary import RoundedJSONNumber, checked_json_number
+
+    try:
+        body = json.loads(await request.body(), parse_float=checked_json_number)
+    except (ArithmeticError, ValueError):
+        raise HTTPException(422, "Invalid case history input") from None
+    if not isinstance(body, dict) or not isinstance(body.get("observations"), list):
+        return
+    for index, observation in enumerate(body["observations"]):
+        record = observation.get("record") if isinstance(observation, dict) else None
+        if not isinstance(record, dict):
+            continue
+        for group in ("awards", "contracts"):
+            rows = record.get(group)
+            if not isinstance(rows, list):
+                continue
+            for row_index, row in enumerate(rows):
+                value = row.get("value") if isinstance(row, dict) else None
+                if isinstance(value, dict) and isinstance(value.get("amount"), RoundedJSONNumber):
+                    raise HTTPException(422, detail={
+                        "code": "monetary_amount_precision_loss",
+                        "path": f"/observations/{index}/record/{group}/{row_index}/value/amount",
+                        "message": "Use an exact decimal string for this monetary amount.",
+                    })
+
+
+@app.post("/cases/history", dependencies=[Depends(_verify_case_amount_tokens)])
 def replay_case_history(request: CaseHistoryRequest, download: bool = False):
     """Build an offline-replayable history from supplied, source-scoped releases.
     

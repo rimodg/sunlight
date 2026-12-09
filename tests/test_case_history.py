@@ -640,8 +640,8 @@ def test_linkage_within_release_unrelated_update():
     assert linkage['cross_release_status'] == 'NOT_APPLICABLE'
     assert 'No cross-release financial links or all within-release' in linkage['cross_release_desc']
     assert linkage['overall_verdict'] == 'FULLY_LINKED — All award-contract chains established'
-    assert linkage['assessment_version'] == 'sunlight.linkage-assessment.v3'
-    assert linkage['financial_coverage_version'] == 'sunlight.financial-coverage.v2'
+    assert linkage['assessment_version'] == 'sunlight.linkage-assessment.v4'
+    assert linkage['financial_coverage_version'] == 'sunlight.financial-coverage.v3'
     assert 'award_coverage' in linkage['coverage']
     assert linkage['coverage']['award_coverage']['ratio'] == '1'
 
@@ -689,8 +689,8 @@ def test_linkage_cross_release_award_in_r1_contract_in_r2():
     assert linkage['cross_release_status'] == 'RESOLVED'
     assert 'Cross-release' in linkage['cross_release_desc']
     assert linkage['overall_verdict'] == 'FULLY_LINKED — All award-contract chains established'
-    assert linkage['assessment_version'] == 'sunlight.linkage-assessment.v3'
-    assert linkage['financial_coverage_version'] == 'sunlight.financial-coverage.v2'
+    assert linkage['assessment_version'] == 'sunlight.linkage-assessment.v4'
+    assert linkage['financial_coverage_version'] == 'sunlight.financial-coverage.v3'
     assert 'award_coverage' in linkage['coverage']
     assert linkage['coverage']['award_coverage']['ratio'] == '1'
 
@@ -748,7 +748,7 @@ def test_linkage_cross_release_award_id_mismatch():
     assert 'unlinked' in linkage['trace_desc'].lower()
     assert linkage['trace_status'] == 'INCOMPLETE'  # Trace is incomplete when awards are unlinked
     assert '1/2 awards linked' in linkage['overall_verdict'] or 'linked, others unlinked' in linkage['overall_verdict']
-    assert linkage['assessment_version'] == 'sunlight.linkage-assessment.v3'
+    assert linkage['assessment_version'] == 'sunlight.linkage-assessment.v4'
     assert linkage['coverage']['award_coverage']['numerator'] == 1
     assert linkage['coverage']['award_coverage']['denominator'] == 2
 
@@ -779,8 +779,8 @@ def test_linkage_award_without_contract():
     assert linkage['link_status'] == 'NO_CONTRACT_OBSERVED'
     assert linkage['cross_release_status'] == 'NOT_APPLICABLE'
     assert 'No contract observed' in linkage['link_desc']
-    assert linkage['assessment_version'] == 'sunlight.linkage-assessment.v3'
-    assert linkage['financial_coverage_version'] == 'sunlight.financial-coverage.v2'
+    assert linkage['assessment_version'] == 'sunlight.linkage-assessment.v4'
+    assert linkage['financial_coverage_version'] == 'sunlight.financial-coverage.v3'
 
 
 def test_linkage_later_matching_contract():
@@ -825,7 +825,7 @@ def test_linkage_later_matching_contract():
     assert linkage['link_status'] == 'FULLY_LINKED'
     assert linkage['cross_release_status'] == 'RESOLVED'
     assert 'Cross-release' in linkage['cross_release_desc']
-    assert linkage['assessment_version'] == 'sunlight.linkage-assessment.v3'
+    assert linkage['assessment_version'] == 'sunlight.linkage-assessment.v4'
     assert linkage['coverage']['award_coverage']['ratio'] == '1'
 
 
@@ -871,7 +871,7 @@ def test_linkage_earlier_knowledge_cutoff():
     assert linkage['link_status'] == 'FULLY_LINKED'
     assert linkage['link_desc'] == 'All award-contract links resolved'
     assert linkage['cross_release_status'] == 'NOT_APPLICABLE'
-    assert linkage['assessment_version'] == 'sunlight.linkage-assessment.v3'
+    assert linkage['assessment_version'] == 'sunlight.linkage-assessment.v4'
 
 
 def test_linkage_multiple_independent_awards_contracts():

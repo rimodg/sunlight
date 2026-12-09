@@ -66,6 +66,10 @@ def scalar(value, kind, path):
             except ValueError:
                 pass
     elif kind == "amount":
+        from monetary import RoundedJSONNumber
+
+        if isinstance(value, RoundedJSONNumber):
+            raise FieldRefusal(path, "monetary_amount_precision_loss")
         try:
             valid = type(value) in (int, float) and math.isfinite(value)
         except OverflowError:

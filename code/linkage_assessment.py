@@ -13,8 +13,10 @@ getcontext().prec = 50
 
 LEGACY_ASSESSMENT_VERSION = 'sunlight.linkage-assessment.v2'
 LEGACY_FINANCIAL_COVERAGE_VERSION = 'sunlight.financial-coverage.v1'
-ASSESSMENT_VERSION = 'sunlight.linkage-assessment.v3'
-FINANCIAL_COVERAGE_VERSION = 'sunlight.financial-coverage.v2'
+ARCHIVED_ASSESSMENT_VERSION = 'sunlight.linkage-assessment.v3'
+ARCHIVED_FINANCIAL_COVERAGE_VERSION = 'sunlight.financial-coverage.v2'
+ASSESSMENT_VERSION = 'sunlight.linkage-assessment.v4'
+FINANCIAL_COVERAGE_VERSION = 'sunlight.financial-coverage.v3'
 ECONOMIC_IDENTITY_CONFLICT = 'ambiguous_economic_identity'
 
 # Import shared monetary utilities
@@ -235,15 +237,15 @@ def _institutional_verification_decision(
     }
 
 
-def assess_linkage(packet: dict, *, legacy: bool = False) -> dict:
+def assess_linkage(packet: dict, *, legacy: bool = False, historical: bool = False) -> dict:
     """
     Produce a structured linkage assessment from the case packet.
 
     This is the single authoritative source for award-to-contract linkage conclusions.
     All consumers (renderer, verifier, API, offline replay) must consume this assessment.
 
-    Legacy assessment reconstructs the stored v2 digest and brief. Institutional
-    eligibility always uses the current assessment.
+    Historical options reconstruct a stored v2 or v3 digest and brief.
+    Institutional eligibility always uses the current assessment.
 
     Returns a dict with:
     - link_status: NO_CONTRACT_OBSERVED | NO_ELIGIBLE_CONTRACTS | FULLY_LINKED | PARTIALLY_LINKED | UNRESOLVED | AMBIGUOUS
@@ -270,13 +272,17 @@ def assess_linkage(packet: dict, *, legacy: bool = False) -> dict:
         published_by=published_by,
         known_by=known_by,
         legacy=legacy,
+        historical=historical,
     )
 
     linkage = economic_state_to_linkage_assessment(economic_state)
-    linkage['assessment_version'] = LEGACY_ASSESSMENT_VERSION if legacy else ASSESSMENT_VERSION
-    linkage['financial_coverage_version'] = (
-        LEGACY_FINANCIAL_COVERAGE_VERSION if legacy else FINANCIAL_COVERAGE_VERSION
-    )
+    if legacy:
+        versions = LEGACY_ASSESSMENT_VERSION, LEGACY_FINANCIAL_COVERAGE_VERSION
+    elif historical:
+        versions = ARCHIVED_ASSESSMENT_VERSION, ARCHIVED_FINANCIAL_COVERAGE_VERSION
+    else:
+        versions = ASSESSMENT_VERSION, FINANCIAL_COVERAGE_VERSION
+    linkage['assessment_version'], linkage['financial_coverage_version'] = versions
     
     # The packet trace belongs to the archival replay profile. Current claims
     # and decisions use the resolver's distinct relationships.

@@ -18,12 +18,9 @@ must consume this resolver for economic state determination.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from decimal import Decimal, getcontext
+from decimal import Decimal, localcontext
 from typing import Any, Dict, List, Optional, Set, Tuple
 from collections import defaultdict
-
-# Set high precision for exact decimal arithmetic
-getcontext().prec = 50
 
 # Import shared utilities
 from monetary import (
@@ -33,14 +30,18 @@ from monetary import (
     MonetaryStatus,
     NormalizedMonetary,
 )
-from financial_observation import inventory, normalize_source_monetary, publication_order, reconcile
+from evidence_reference import evidence_order, select_evidence
+from financial_observation import (
+    DISPLAY_RATIO, EXACT_MONEY, current_financial_terms, economic_terms, eligible_status, inventory,
+    normalize_source_monetary, publication_order, reconcile, simultaneous_conflicts,
+)
 from watch_identity import digest
-from watch_journal import utc
 from award_finance import release_finance
 
 
 LEGACY_RESOLVER_VERSION = 'sunlight.economic-state.v1'
-RESOLVER_VERSION = 'sunlight.economic-state.v2'
+ARCHIVED_RESOLVER_VERSION = 'sunlight.economic-state.v2'
+RESOLVER_VERSION = 'sunlight.economic-state.v3'
 
 
 @dataclass(frozen=True)
@@ -72,11 +73,13 @@ class EconomicEntity:
     explicit_status: bool  # Whether status was explicitly set (not inferred)
     original_record: Dict  # The original award/contract record from evidence
     evidence_path: str = ''
+    term_evidence: Dict = field(default_factory=dict)
+    historical: bool = False
     
     @property
     def is_eligible(self) -> bool:
-        """Whether this entity is eligible (not cancelled/superseded)."""
-        return self.status not in ('cancelled', 'superseded')
+        """Whether this entity participates in the eligible population."""
+        return eligible_status(self.status, historical=self.historical)
     
     @property
     def has_known_value(self) -> bool:
@@ -181,13 +184,7 @@ def _contract_key(contract: Dict) -> Tuple[str, str]:
 def _economic_terms(row, status_field, value_field):
     value = row.get(value_field)
     money = value if isinstance(value, NormalizedMonetary) else normalize_monetary(value)
-    # When a published amount cannot be normalized, preserve the underlying
-    # assertion for comparison. Distinct invalid values are not equivalent.
-    amount = money.amount if money.amount is not None else money.original_amount
-    reference = row.get('award_reference')
-    if not isinstance(reference, str) or not reference.strip():
-        reference = None
-    return (row.get(status_field), amount, money.currency, money.status, reference)
+    return economic_terms(row.get(status_field), money, row.get('award_reference'))
 
 
 def _deduplicate_entities(
@@ -198,6 +195,7 @@ def _deduplicate_entities(
     value_field: str = 'value',
     *,
     legacy: bool = False,
+    historical: bool = False,
 ) -> Tuple[List[Dict], List[Dict]]:
     """Classify each identity once, keeping the source rows of conflicting terms."""
     groups = defaultdict(list)
@@ -220,6 +218,15 @@ def _deduplicate_entities(
             if legacy or any(_economic_terms(row, status_field, value_field) != first_terms
                              for row in rows[1:]):
                 candidates.extend(rows)
+
+        if not (legacy or historical):
+            tied = set(simultaneous_conflicts(
+                (index, row['evidence_digest'], row.get(evidence_date_field), row['original_record'])
+                for index, row in enumerate(group)
+            ))
+            existing = {id(row) for row in candidates}
+            candidates.extend(row for index, row in enumerate(group)
+                              if index in tied and id(row) not in existing)
 
         if candidates:
             ambiguous.append({'ocid': ocid, 'id': identifier, 'candidates': candidates})
@@ -269,10 +276,10 @@ def _deduplicate_entities(
     return unique, ambiguous
 
 
-def _entity_value(value, *, legacy):
+def _entity_value(value, *, legacy, historical):
     if legacy:
         return normalize_monetary(value) if value else None
-    return normalize_source_monetary(value) if value is not None else None
+    return normalize_source_monetary(value, historical=historical) if value is not None else None
 
 
 def _compare_entity_currencies(award, contract):
@@ -287,19 +294,29 @@ def _compare_entity_currencies(award, contract):
             evidence='Published currency is not a nonblank string',
             reason='One or more monetary values lack a usable currency',
         )
-    return compare_currencies(award.original_record.get('value'), contract.original_record.get('value'), 'linked')
+    def published_value(entity):
+        if not entity.term_evidence:
+            return entity.original_record.get('value')
+        if entity.value:
+            return {'amount': entity.value.original_amount, 'currency': entity.value.original_currency}
+        return None
+
+    return compare_currencies(published_value(award), published_value(contract), 'linked')
 
 
-def _economic_entity(row, entity_type):
+def _economic_entity(row, entity_type, *, financial_terms=None, historical=False):
+    value, _, lineage = (row['value'], None, {}) if financial_terms is None else financial_terms
     return EconomicEntity(
         identity=EconomicIdentity(row['ocid'], row[f'{entity_type}_id'], entity_type),
         status=row['status'],
-        value=row['value'],
+        value=value,
         evidence_date=row['evidence_date'],
         evidence_digest=row['evidence_digest'],
         explicit_status=row['explicit_status'],
         original_record=row['original_record'],
         evidence_path=row[f'{entity_type}_path'],
+        term_evidence=lineage,
+        historical=historical,
     )
 
 
@@ -309,6 +326,7 @@ def resolve_economic_state(
     published_by: Optional[str] = None,
     known_by: Optional[str] = None,
     legacy: bool = False,
+    historical: bool = False,
 ) -> EconomicState:
     """
     Resolve the authoritative economic state from evidence observations.
@@ -322,37 +340,19 @@ def resolve_economic_state(
     Returns:
         EconomicState with complete authoritative resolution
     """
-    # Validate cutoffs
-    for limit in (published_by, known_by):
-        if limit is not None:
-            utc(limit)
-    
-    # Filter and order observations by cutoffs
-    timeline = {}
-    scope = None
-    for item in observations:
-        record, ref = item['record'], item['reference']
-        if ref['schema'] != 'sunlight.evidence-reference.v1' or ref['retained_sha256'] != digest(record):
-            raise ValueError('Retained evidence mismatch')
-        if ref['published_at'] != record.get('date') or ref['identifier'] != record.get('id'):
-            raise ValueError('Release metadata mismatch')
-        identity = (ref['source'], record['ocid'])
-        if not all(isinstance(v, str) and v.strip() for v in identity) or (scope and scope != identity):
-            raise ValueError('Expected one publisher namespace and contracting process')
-        scope = identity
-        clocks = (ref['published_at'], ref['captured_at'])
-        if any(limit and (not value or utc(value) > utc(limit))
-               for value, limit in zip(clocks, (published_by, known_by))):
-            continue
-        timeline[digest(item)] = item
-    
-    def order(key):
-        ref = timeline[key]['reference']
-        return (utc(ref['published_at']) if ref['published_at'] else '',
-                utc(ref['captured_at']) if ref['captured_at'] else '', key)
-    
-    versions = sorted(timeline, key=order)
-    resolver_version = LEGACY_RESOLVER_VERSION if legacy else RESOLVER_VERSION
+    with localcontext(DISPLAY_RATIO if legacy or historical else EXACT_MONEY):
+        return _resolve_selected_state(observations, published_by, known_by, legacy, historical)
+
+
+def _resolve_selected_state(observations, published_by, known_by, legacy, historical):
+    scope, timeline = select_evidence(
+        observations, published_by=published_by, known_by=known_by,
+        select_recaptures=not (legacy or historical),
+    )
+    versions = sorted(timeline, key=lambda key: evidence_order(timeline[key], key))
+    resolver_version = (
+        LEGACY_RESOLVER_VERSION if legacy else ARCHIVED_RESOLVER_VERSION if historical else RESOLVER_VERSION
+    )
     
     if not versions:
         return EconomicState(
@@ -361,13 +361,13 @@ def resolve_economic_state(
             procurement_ocid=scope[1] if scope else '',
             publication_cutoff=published_by,
             knowledge_cutoff=known_by,
-            observation_inventory=inventory({}, [], legacy=legacy),
+            observation_inventory=inventory({}, [], legacy=legacy, historical=historical),
         )
     
     publisher_ns = scope[0] if scope else ''
     procurement_ocid = scope[1] if scope else ''
     
-    source_inventory = inventory(timeline, versions, legacy=legacy)
+    source_inventory = inventory(timeline, versions, legacy=legacy, historical=historical)
     # Only declared economic identities enter the resolver.
     all_awards = []
     all_contracts = []
@@ -391,7 +391,7 @@ def resolve_economic_state(
             explicit_status = 'status' in award
             status = award.get('status', 'active')
             value_obj = award.get('value')
-            norm_value = _entity_value(value_obj, legacy=legacy)
+            norm_value = _entity_value(value_obj, legacy=legacy, historical=historical)
             
             all_awards.append({
                 'ocid': ocid,
@@ -414,7 +414,7 @@ def resolve_economic_state(
             explicit_status = 'status' in contract
             status = contract.get('status', 'active')
             value_obj = contract.get('value')
-            norm_value = _entity_value(value_obj, legacy=legacy)
+            norm_value = _entity_value(value_obj, legacy=legacy, historical=historical)
             award_ref = contract.get('awardID')
             
             if not isinstance(cid, str) or not cid.strip():
@@ -435,7 +435,7 @@ def resolve_economic_state(
 
     # Classify before eligibility or linkage. Contradictory rows remain
     # evidence occurrences but only resolved identities enter current accounting.
-    options = {'legacy': True} if legacy else {}
+    options = {'legacy': True} if legacy else {'historical': True} if historical else {}
     unique_awards, ambiguous_awards = _deduplicate_entities(all_awards, _award_key, **options)
     unique_contracts, ambiguous_contracts = _deduplicate_entities(all_contracts, _contract_key, **options)
     conflicts = {}
@@ -443,7 +443,8 @@ def resolve_economic_state(
     for entity_type, results in (('award', ambiguous_awards), ('contract', ambiguous_contracts)):
         for result in results:
             identity = EconomicIdentity(result['ocid'], result['id'], entity_type)
-            candidates = [_economic_entity(row, entity_type) for row in result['candidates']]
+            candidates = [_economic_entity(row, entity_type, historical=legacy or historical)
+                          for row in result['candidates']]
             conflicts[identity] = candidates
             if legacy:
                 partition_diagnostic_errors.extend(
@@ -455,27 +456,46 @@ def resolve_economic_state(
                     f'{entity_type}_id_conflict_in_same_release: {identity.entity_id}'
                 )
 
+    def compile_terms(rows, key, entity_type):
+        grouped = defaultdict(list)
+        if legacy or historical:
+            return {}
+        for row in sorted(rows, key=lambda item: publication_order(
+            item['evidence_date'], item['evidence'], item['evidence_digest']
+        )):
+            location = row['evidence_digest'], row[f'{entity_type}_path']
+            grouped[key(row)].append((location, row['original_record']))
+        return {identity: current_financial_terms(items) for identity, items in grouped.items()}
+
+    award_terms = compile_terms(all_awards, _award_key, 'award')
+    contract_terms = compile_terms(all_contracts, _contract_key, 'contract')
     award_entities = {}
     for row in unique_awards:
-        if row.get('is_eligible', row['status'] not in ('cancelled', 'superseded')):
-            entity = _economic_entity(row, 'award')
+        if row.get('is_eligible', eligible_status(row['status'], historical=legacy or historical)):
+            entity = _economic_entity(row, 'award', financial_terms=award_terms.get(_award_key(row)),
+                                      historical=legacy or historical)
             award_entities[entity.identity] = entity
 
     contract_entities = {}
     for row in unique_contracts:
-        if row['status'] not in ('cancelled', 'superseded'):
-            entity = _economic_entity(row, 'contract')
+        if eligible_status(row['status'], historical=legacy or historical):
+            entity = _economic_entity(row, 'contract', financial_terms=contract_terms.get(_contract_key(row)),
+                                      historical=legacy or historical)
             contract_entities[entity.identity] = entity
 
     cancelled_awards = {_award_key(row) for row in all_awards if row['status'] == 'cancelled'}
+    known_awards = {_award_key(row) for row in unique_awards}
     validated_rels, unresolved_rels, ambiguous_rels = [], [], []
     for row in unique_contracts:
         contract = contract_entities.get(EconomicIdentity(row['ocid'], row['contract_id'], 'contract'))
         if contract is None:
             continue
-        aid = row['award_reference']
+        terms = contract_terms.get(_contract_key(row))
+        aid = terms[1] if terms is not None else row['award_reference']
         contract_lineage = {'evidence': row['evidence'] if legacy else contract.evidence_digest,
                             'path': contract.evidence_path}
+        if terms is not None:
+            contract_lineage = contract.term_evidence.get('award_reference', contract_lineage)
         if not isinstance(aid, str) or not aid.strip():
             unresolved_rels.append(UnresolvedRelationship(
                 contract=contract,
@@ -489,7 +509,7 @@ def resolve_economic_state(
         if award_identity in conflicts:
             candidates = conflicts[award_identity]
             if legacy:
-                candidates = [_economic_entity(award, 'award') for award in all_awards
+                candidates = [_economic_entity(award, 'award', historical=True) for award in all_awards
                               if _award_key(award) == (row['ocid'], aid)]
             ambiguous_rels.append(AmbiguousRelationship(
                 contract=contract,
@@ -500,10 +520,15 @@ def resolve_economic_state(
 
         award = award_entities.get(award_identity)
         if award is None:
+            reason = 'award_absent'
+            if (row['ocid'], aid) in cancelled_awards:
+                reason = 'award_cancelled'
+            elif not (legacy or historical) and (row['ocid'], aid) in known_awards:
+                reason = 'award_not_eligible'
             unresolved_rels.append(UnresolvedRelationship(
                 contract=contract,
                 referenced_award_id=aid,
-                reason='award_cancelled' if (row['ocid'], aid) in cancelled_awards else 'award_absent',
+                reason=reason,
                 evidence_lineage=[contract_lineage],
             ))
             continue
@@ -617,9 +642,9 @@ def resolve_economic_state(
     
     # Verify accounting invariants
     invariant_errors = reconcile(source_inventory, 'awards', unique_awards, award_entities, timeline,
-                                 () if legacy else ambiguous_awards, legacy=legacy)
+                                 () if legacy else ambiguous_awards, legacy=legacy, historical=historical)
     invariant_errors += reconcile(source_inventory, 'contracts', unique_contracts, contract_entities, timeline,
-                                  () if legacy else ambiguous_contracts, legacy=legacy)
+                                  () if legacy else ambiguous_contracts, legacy=legacy, historical=historical)
     if not legacy and any(digest(item) != key for key, item in timeline.items()):
         invariant_errors.append('Selected evidence changed during financial resolution')
     invariants_passed = not invariant_errors
@@ -666,12 +691,13 @@ def resolve_economic_state(
     total_eligible_contracts = len(eligible_contract_ids)
     total_linked_contracts = len(linked_contract_ids)
     
+    ratios = DISPLAY_RATIO.copy()
     award_coverage = None
     if total_eligible_awards > 0:
         award_coverage = {
             'numerator': total_linked_awards,
             'denominator': total_eligible_awards,
-            'ratio': str(Decimal(total_linked_awards) / Decimal(total_eligible_awards))
+            'ratio': str(ratios.divide(total_linked_awards, total_eligible_awards))
         }
     
     contract_coverage = None
@@ -679,7 +705,7 @@ def resolve_economic_state(
         contract_coverage = {
             'numerator': total_linked_contracts,
             'denominator': total_eligible_contracts,
-            'ratio': str(Decimal(total_linked_contracts) / Decimal(total_eligible_contracts))
+            'ratio': str(ratios.divide(total_linked_contracts, total_eligible_contracts))
         }
     
     # Value coverage per currency
@@ -693,7 +719,7 @@ def resolve_economic_state(
         if curr in signed_award_currencies:
             value['note'] = 'signed_values'
         elif part.eligible_value > 0:
-            value['ratio'] = str(part.linked_value / part.eligible_value)
+            value['ratio'] = str(ratios.divide(part.linked_value, part.eligible_value))
         else:
             value['note'] = 'denominator_zero'
         value_coverage[curr] = value
@@ -845,6 +871,8 @@ def economic_state_to_linkage_assessment(state: EconomicState) -> Dict:
             'contract_evidence': rel.evidence_lineage[0]['evidence'] if rel.evidence_lineage else '',
             'award_observations': rel.evidence_lineage[1:] if len(rel.evidence_lineage) > 1 else [],
             'basis': rel.basis,
+            **({'contract_term_evidence': rel.contract.term_evidence, 'award_term_evidence': rel.award.term_evidence}
+               if state.resolver_version == RESOLVER_VERSION else {}),
         })
     
     for rel in state.unresolved_relationships:
@@ -855,6 +883,8 @@ def economic_state_to_linkage_assessment(state: EconomicState) -> Dict:
             'contract_evidence': rel.evidence_lineage[0]['evidence'] if rel.evidence_lineage else '',
             'award_observations': [],
             'reason': rel.reason,
+            **({'contract_term_evidence': rel.contract.term_evidence}
+               if state.resolver_version == RESOLVER_VERSION else {}),
         })
     
     for rel in state.ambiguous_relationships:
@@ -881,20 +911,24 @@ def economic_state_to_linkage_assessment(state: EconomicState) -> Dict:
         'unlinked_award_value': {
             curr: str(part.unlinked_unresolved_value) 
             for curr, part in state.award_partitions.items()
+            if curr != 'UNKNOWN' or state.resolver_version != RESOLVER_VERSION
         },
         'unresolved_contract_value': {
             curr: str(part.unlinked_unresolved_value) 
             for curr, part in state.contract_partitions.items()
+            if curr != 'UNKNOWN' or state.resolver_version != RESOLVER_VERSION
         },
         'awards_with_unknown_value': sum(p.unknown_count for p in state.award_partitions.values()),
         'contracts_with_unknown_value': sum(p.unknown_count for p in state.contract_partitions.values()),
         'raw_award_values': {
             curr: str(part.eligible_value) 
             for curr, part in state.award_partitions.items()
+            if curr != 'UNKNOWN' or state.resolver_version != RESOLVER_VERSION
         },
         'raw_contract_values': {
             curr: str(part.eligible_value) 
             for curr, part in state.contract_partitions.items()
+            if curr != 'UNKNOWN' or state.resolver_version != RESOLVER_VERSION
         },
         'fully_assessable': (
             bool(state.evidence_observations) and not missing_ids and not state.identity_conflicts and

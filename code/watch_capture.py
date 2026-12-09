@@ -122,13 +122,15 @@ def party(identifiers, locator):
 def project_page(source, body, *, url=None):
     """Project before admission. Refused rows keep only a fixed reason and path."""
     from watch_projection import SCHEMA, VERSIONS, FieldRefusal, project_record
+    from monetary import checked_json_number
     from urllib.parse import parse_qs, urlencode, urlunparse
     if len(body) > MAX_BYTES:
         raise ValueError("source_body_too_large")
-    doc = json.loads(body)
+    adapter = source["adapter"]
+    doc = (json.loads(body, parse_float=checked_json_number) if adapter in {"contracts_finder", "central_platform"}
+           else json.loads(body))
     if not isinstance(doc, dict):
         raise ValueError("source_document_must_be_object")
-    adapter = source["adapter"]
     key = "releases" if adapter in {"contracts_finder", "central_platform"} else "rows"
     rows = doc.get(key)
     if not isinstance(rows, list):

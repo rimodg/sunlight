@@ -28,6 +28,17 @@ class MonetaryStatus:
     UNKNOWN = "UNKNOWN"                    # Other unsupported monetary interpretation
 
 
+class RoundedJSONNumber(float):
+    """A JSON number whose decimal value would change through float retention."""
+
+
+def checked_json_number(token):
+    number = float(token)
+    if Decimal(str(number)) != Decimal(token):
+        return RoundedJSONNumber(number)
+    return number
+
+
 @dataclass(frozen=True)
 class NormalizedMonetary:
     """Result of monetary normalization with explicit status."""
