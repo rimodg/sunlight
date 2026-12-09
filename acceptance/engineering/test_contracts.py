@@ -367,6 +367,54 @@ def test_resolved_value_must_match_selected_source():
             offline_bundle(packet, require_institutional_valid=False)
 
 
+def test_resolved_terms_must_follow_effective_publications():
+    original = release(1, [contract(120, "X")])
+    cancelled = release(2, [dict(contract(120, "X"), status="cancelled")], [])
+    amount_only = contract(100, "X")
+    del amount_only["status"]
+    corrected_cancelled = release(3, [amount_only], [])
+    corrected_active = release(2, [contract(150, "X")], [])
+    cases = [([original, cancelled, corrected_cancelled], {}, "reactivate"),
+             ([original, corrected_active], {"GBP": "150"}, "stale")]
+    client = TestClient(app, raise_server_exceptions=False)
+    resolve = es._deduplicate_entities
+    outcomes = []
+    for observations, current, substitution in cases:
+        packet = case_history(observations)
+        request = history_request(observations)
+        assert assess_linkage(packet)["coverage"]["raw_contract_values"] == current
+        assert client.post("/cases/history?download=true", json=request).status_code == 200
+
+        def substitute_current_row(entities, *args, **kwargs):
+            resolved, conflicts = resolve(entities, *args, **kwargs)
+            for index, row in enumerate(resolved):
+                if row.get("contract_id") != "X":
+                    continue
+                if substitution == "reactivate":
+                    resolved[index] = dict(row, status="active")
+                else:
+                    resolved[index] = deepcopy(next(source for source in entities
+                                                    if source["evidence_digest"] == digest(original)))
+            return resolved, conflicts
+
+        with patch.object(es, "_deduplicate_entities", substitute_current_row):
+            result = assess_linkage(packet)
+            response = client.post("/cases/history?download=true", json=request)
+            try:
+                offline_bundle(packet, require_institutional_valid=False)
+            except ValueError as error:
+                diagnostic_denied = "population" in str(error).lower()
+            else:
+                diagnostic_denied = False
+            outcomes.append((substitution, result["coverage"]["invariants_passed"],
+                             result["institutional_verification"]["institutional_valid"],
+                             response.status_code, "financial_population_invalid" in response.text,
+                             diagnostic_denied))
+
+    assert outcomes == [("reactivate", False, False, 422, True, True),
+                        ("stale", False, False, 422, True, True)]
+
+
 def test_equivalent_rows_repeat_observations_only():
     obs = release(1, [contract(120, "X"), contract("120.000", "X")],
                   [award(120), award("120.00")])
