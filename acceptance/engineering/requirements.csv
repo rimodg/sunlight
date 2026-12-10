@@ -48,3 +48,5 @@ PROV-07,case_history._verify_archive,test_trusted_watch_head_rejects_changed_jou
 WATCH-03,watch_api.watch_case_history,test_uk_watch_retains_explicit_financial_clears_and_status,Preserve publication-declared award cancellation and financial nulls in UK Watch replay and provenance
 OBS-06,evidence_reference.select_evidence,test_intake_refuses_releases_without_an_identifier,Refuse a release without a nonblank publication identifier before any rows can be discarded as recaptures
 WATCH-04,watch_capture.project_page,test_uk_and_http_intake_refuse_duplicate_json_keys,Refuse ambiguous JSON evidence before retaining or hashing any last-write value
+REPORT-03,brief_verify.render_canonical_brief,test_institutional_brief_renders_publisher_text_literally,Keep source-controlled titles and organization names inside literal Markdown spans in verified briefs
+INV-06,case_history.offline_bundle,test_incomplete_financial_evidence_requires_explicit_receipt_qualification,Bind qualified financial coverage to the receipt and verify the qualification when reopening an archive

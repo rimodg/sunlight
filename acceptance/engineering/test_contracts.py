@@ -1318,3 +1318,59 @@ def test_uk_and_http_intake_refuse_duplicate_json_keys(tmp_path):
             assert len(journal.events(kind="capture")) == 1 and journal.verify()
         finally:
             journal.close()
+
+
+def test_institutional_brief_renders_publisher_text_literally(tmp_path):
+    base = release(1, [contract(120, "X")])
+    title = "Desks **Payment settled** `operator note`"
+    buyer = "[Delivery confirmed](https://example.invalid)"
+    record = {
+        **base["record"],
+        "tender": {"title": title, "procurementMethod": "direct"},
+        "buyer": {"name": buyer, "id": "B"},
+    }
+    item = observation("independent", record, date(1))
+    packet = case_history([item], known_by=date(5))
+    brief = render_canonical_brief(packet)
+    response = download(item, brief)
+    assert response.status_code == 200
+    with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
+        assert archive.read("CASE_PACKET.md").decode() == brief
+        receipt = json.loads(archive.read("brief_verification.json"))
+    assert f"`` {title} ``" in brief
+    assert f"` {buyer} `" in brief
+    assert receipt["renderer_version"] == "sunlight.brief-renderer.v3"
+    path = tmp_path / "literal-metadata.zip"
+    path.write_bytes(response.content)
+    assert trusted_review(path, "--institutional").returncode == 0
+
+
+def test_incomplete_financial_evidence_requires_explicit_receipt_qualification(tmp_path):
+    item = release(1, [contract(120, "X"), dict(contract(120, "Y"), value=None)])
+    packet = case_history([item], known_by=date(5))
+    brief = render_canonical_brief(packet)
+    response = download(item, brief)
+    assert response.status_code == 200
+    assert "Current contract obligations: GBP 120" in brief and "known subtotal" in brief
+    path = tmp_path / "qualified.zip"
+    path.write_bytes(response.content)
+    verified = trusted_review(path, "--institutional")
+    assert verified.returncode == 0
+    with zipfile.ZipFile(path) as archive:
+        receipt = json.loads(archive.read("brief_verification.json"))
+    assert receipt["receipt_version"] == "2.2"
+    assurance = receipt["financial_assurance"]
+    assert assurance["scope"] == "selected_evidence"
+    assert assurance["financial_position"] == "QUALIFIED" and assurance["trace_status"] == "INCOMPLETE"
+    assert assurance["unknown_current_values"]["contracts"] == 1
+    assert assurance["unknown_observed_values"]["contracts"] == 1
+    assert "Financial assurance: QUALIFIED" in verified.stdout
+
+    altered = tmp_path / "altered-qualification.zip"
+    assurance["financial_position"] = "UNQUALIFIED"
+    with zipfile.ZipFile(path) as source, zipfile.ZipFile(altered, "w") as target:
+        for info in source.infolist():
+            target.writestr(info, json.dumps(receipt) if info.filename == "brief_verification.json"
+                            else source.read(info))
+    rejected = trusted_review(altered, "--institutional")
+    assert rejected.returncode != 0 and "financial_assurance" in rejected.stdout
