@@ -15,6 +15,7 @@ from case_history import case_history, observation, offline_bundle
 BASELINE = "a763194b427169492897d69c594261c461622c0c"
 PHASE1A = "16a6195e18d6065a19475af42d399c645fbc3b1b"
 PHASE1A_CLOSURE = "e964f5a7e91a80b1e1e1f978ef513db64093a4fc"
+PHASE1B_PROVENANCE = "4f2bbde5185f911e3460da322f0da3cacbc97847"
 ROOT = Path(__file__).resolve().parents[1]
 MODULES = (
     "case_history.py", "award_finance.py", "evidence_reference.py", "watch_identity.py",
@@ -241,3 +242,28 @@ def test_phase1a_archives_replay_with_original_amounts_and_current_assurance(tru
     assert replay.returncode == 0 and "Brief verified: True" in replay.stdout
     refused = verify(current, rounded, "--institutional")
     assert refused.returncode != 0 and "historical_financial_position_changed" in refused.stdout
+
+
+def test_phase1b_renderer_v2_replays_and_reports_the_current_qualification(trusted_verifiers, tmp_path):
+    _, current = trusted_verifiers
+    prior = tmp_path / "phase1b-verifier"
+    prior.mkdir()
+    copy_historical_verifier(PHASE1B_PROVENANCE, prior)
+    for name in ("watch_provenance.py", "watch_capture.py", "watch_projection.py"):
+        (prior / name).write_bytes(subprocess.check_output(
+            ["git", "show", f"{PHASE1B_PROVENANCE}:code/{name}"], cwd=ROOT,
+        ))
+
+    archive = tmp_path / "historical-qualified.zip"
+    unknown = dict(contract(None), id="Y")
+    legacy_archive(prior, archive, release([award("B", 100)], [contract(100), unknown]))
+    with zipfile.ZipFile(archive) as bundle:
+        receipt = json.loads(bundle.read("brief_verification.json"))
+    assert receipt["renderer_version"] == "sunlight.brief-renderer.v2"
+    assert receipt["receipt_version"] == "2.0" and "financial_assurance" not in receipt
+
+    for flags in ((), ("--require-brief",), ("--institutional",)):
+        result = verify(current, archive, *flags)
+        assert result.returncode == 0 and "Brief verified: True" in result.stdout, result.stdout + result.stderr
+        if "--institutional" in flags:
+            assert "Financial assurance: QUALIFIED" in result.stdout
