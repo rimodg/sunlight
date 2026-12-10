@@ -1266,3 +1266,55 @@ def test_uk_watch_retains_explicit_financial_clears_and_status(tmp_path, monkeyp
         bundle = tmp_path / f"{adapter}-clear.zip"
         bundle.write_bytes(response.content)
         assert review_with_provenance(bundle, journal_path, head).returncode == 0
+
+
+def test_intake_refuses_releases_without_an_identifier():
+    client = TestClient(app, raise_server_exceptions=False)
+    first = release(1, [contract(120, "X")])["record"]
+    second = release(2, [contract(140, "Y")])["record"]
+    control = history_request([observation("independent", first, date(1)),
+                               observation("independent", second, date(2))])
+    assert len(client.post("/cases/history", json=control).json()["observations"]) == 2
+
+    identifiers = (None, "", " ", 42)
+    for identifier in identifiers:
+        records = [dict(first, id=identifier), dict(second, id=identifier)]
+        items = [observation("independent", record, date(index))
+                 for index, record in enumerate(records, 1)]
+        for endpoint in ("/cases/history", "/cases/history?download=true"):
+            response = client.post(endpoint, json=history_request(items))
+            assert response.status_code == 422 and response.headers["content-type"].startswith("application/json")
+        with pytest.raises(ValueError, match="release identifier"):
+            case_history(items)
+
+
+def test_uk_and_http_intake_refuse_duplicate_json_keys(tmp_path):
+    item = release(1, [contract(120, "X")])
+    client = TestClient(app, raise_server_exceptions=False)
+    headers = {"content-type": "application/json"}
+    request = json.dumps(history_request([item]))
+    assert client.post("/cases/history", content=request, headers=headers).status_code == 200
+    for spelling in ('"amount"', r'"\u0061mount"'):
+        body = request.replace('"amount": 120', f'{spelling}: 999, "amount": 120', 1)
+        assert body != request
+        for endpoint in ("/cases/history", "/cases/history?download=true"):
+            response = client.post(endpoint, content=body, headers=headers)
+            assert response.status_code == 422
+            assert response.json()["detail"]["code"] == "duplicate_json_key"
+
+    clean = json.dumps({"version": "1.1", "releases": [item["record"]]})
+    for adapter, endpoint in UK_WATCH_ENDPOINTS.items():
+        source = {"id": adapter, "adapter": adapter, "url": endpoint, "interval_seconds": 60,
+                  "organisation_only_reviewed": True, "profile": None}
+        policy = {"schema": "sunlight.watch-source-policy.v2", "sources": [source]}
+        body = clean.replace('"amount": 120', '"amount": 999, "amount": 120', 1).encode()
+        journal = Journal(tmp_path / adapter / "journal.sqlite3")
+        try:
+            assert capture_watch_page(journal, source, [item["record"]], date(2))["payload"]["capture"]
+            WatchEngine(journal, policy, transport=lambda _: {"status": 200, "body": body},
+                        clock=lambda: date(3)).tick(examine=False)
+            refusal = journal.events(kind="source_receipt")[-1]["payload"]
+            assert refusal["capture"] is None and refusal["outcome"] == "admission_or_adapter_failed"
+            assert len(journal.events(kind="capture")) == 1 and journal.verify()
+        finally:
+            journal.close()
