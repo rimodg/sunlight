@@ -93,24 +93,60 @@ class Journal:
                                 (event_id, kind, at, canonical(payload), previous, chain_hash))
         return ids
 
-    def events(self, *, as_of=None, kind=None):
+    def iter_events(self, *, as_of=None, kind=None, through_seq=None, strict_encoding=False):
         clauses, args = [], []
         if as_of is not None:
             clauses.append("at<=?"); args.append(utc(as_of))
         if kind:
             clauses.append("kind=?"); args.append(kind)
+        if through_seq is not None:
+            clauses.append("seq<=?"); args.append(through_seq)
         where = " WHERE " + " AND ".join(clauses) if clauses else ""
-        return [{**dict(r), "payload": json.loads(r["payload"])} for r in
-                self.db.execute("SELECT * FROM watch_events" + where + " ORDER BY seq", args)]
+        cursor = self.db.execute("SELECT * FROM watch_events" + where + " ORDER BY seq", args)
+        try:
+            for row in cursor:
+                payload = json.loads(row["payload"])
+                if strict_encoding and canonical(payload) != row["payload"]:
+                    raise ValueError("Watch journal payload is not canonical")
+                yield {**dict(row), "payload": payload}
+        finally:
+            cursor.close()
 
-    def verify(self):
+    def events(self, *, as_of=None, kind=None):
+        return list(self.iter_events(as_of=as_of, kind=kind))
+
+    def head(self):
+        row = self.db.execute("SELECT hash FROM watch_events ORDER BY seq DESC LIMIT 1").fetchone()
+        return row["hash"] if row else "0" * 64
+
+    def verify(self, *, strict_encoding=False):
+        return self._verify_chain(strict_encoding=strict_encoding)[1]
+
+    def verified_prefix(self, head):
+        """Verify and locate an independently supplied checkpoint within this snapshot."""
+        if not isinstance(head, str) or not re.fullmatch(r"[0-9a-f]{64}", head):
+            raise ValueError("Trusted Watch head must be a SHA-256 digest")
+        return self._verify_chain(head, strict_encoding=True)[0]
+
+    def _verify_chain(self, head=None, *, strict_encoding):
         previous = "0" * 64
-        for e in self.events():
-            expected = digest({"kind": e["kind"], "at": e["at"], "payload": e["payload"]})
-            if e["id"] != expected or e["previous"] != previous or e["hash"] != digest({"id": expected, "previous": previous}):
-                raise ValueError("journal_integrity_failed")
-            previous = e["hash"]
-        return previous
+        events = self.iter_events(strict_encoding=strict_encoding)
+        last = 0
+        try:
+            for event in events:
+                expected = digest({"kind": event["kind"], "at": event["at"], "payload": event["payload"]})
+                if (event["id"], event["previous"], event["hash"]) != (
+                    expected, previous, digest({"id": expected, "previous": previous}),
+                ):
+                    raise ValueError("journal_integrity_failed")
+                last, previous = event["seq"], event["hash"]
+                if previous == head:
+                    return last, previous
+        finally:
+            events.close()
+        if head is not None:
+            raise ValueError("Trusted Watch head is absent from the journal")
+        return last, previous
 
     def freeze(self, source, url, at, projection, policy_hash, observations=None, *, source_sha256):
         from watch_projection import SCHEMA, VERSIONS
@@ -134,12 +170,20 @@ class Journal:
         return self.append_many(entries)[0]
 
     def capture(self, event_id):
-        row = self.db.execute("SELECT payload FROM watch_events WHERE id=? AND kind='capture'", (event_id,)).fetchone()
+        return self.capture_event(event_id)["payload"]
+
+    def capture_event(self, event_id, *, through_seq=None):
+        sql = "SELECT * FROM watch_events WHERE id=? AND kind='capture'"
+        args = (event_id,)
+        if through_seq is not None:
+            sql += " AND seq<=?"
+            args += (through_seq,)
+        row = self.db.execute(sql, args).fetchone()
         if row is None:
             raise KeyError(event_id)
-        payload = json.loads(row[0])
+        payload = json.loads(row["payload"])
         if "body" in payload:
             raise ValueError("legacy_raw_capture_requires_explicit_migration")
         if digest(payload["projection"]) != payload["projection_sha256"]:
             raise ValueError("capture_integrity_failed")
-        return payload
+        return {**dict(row), "payload": payload}

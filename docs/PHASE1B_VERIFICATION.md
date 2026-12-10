@@ -40,5 +40,6 @@ results. Input decoding refuses ambiguous duplicate archive members,
 duplicate JSON keys and numeric values that would change during decoding.
 
 These checks establish internal consistency against the supplied case and
-receipt. Establishing publisher origin needs independent provenance.
-A separately trusted digest can detect replacement of the entire archive.
+receipt. A separately trusted digest can detect replacement of the entire
+archive. UK Watch archives can additionally be checked against a trusted
+collector journal and checkpoint. [UK Watch provenance](PHASE1B_WATCH_PROVENANCE.md)

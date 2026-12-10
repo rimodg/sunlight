@@ -10,7 +10,9 @@ import zipfile
 import sys
 
 from award_finance import release_finance
-from evidence_reference import evidence_order, evidence_reference, select_evidence
+from evidence_reference import (
+    WATCH_PROVENANCE_FILENAME, WATCH_PROVENANCE_SCHEMA, evidence_order, observation, select_evidence,
+)
 from watch_identity import canonical, digest
 from watch_journal import utc
 from brief_verify import LEGACY_RENDERER_VERSION, RENDERER_VERSION, verify_brief
@@ -29,19 +31,13 @@ RULE = 'reported-award-before-reported-deadline.v1'
 LEGACY_RECEIPT_PROFILE = ('sunlight.institutional-receipt.v1', '1.0')
 RECEIPT_SCHEMA = 'sunlight.institutional-receipt.v2'
 RECEIPT_VERSION = '2.0'
+WATCH_RECEIPT_VERSION = '2.1'
 ARCHIVE_PROFILES = {
     LEGACY_ASSESSMENT_VERSION: (LEGACY_RENDERER_VERSION, LEGACY_FINANCIAL_COVERAGE_VERSION),
     ARCHIVED_ASSESSMENT_VERSION: (RENDERER_VERSION, ARCHIVED_FINANCIAL_COVERAGE_VERSION),
     PHASE1A_ASSESSMENT_VERSION: (RENDERER_VERSION, FINANCIAL_COVERAGE_VERSION),
     ASSESSMENT_VERSION: (RENDERER_VERSION, FINANCIAL_COVERAGE_VERSION),
 }
-
-
-def observation(source, record, captured_at, *, retention='canonical_record', original_sha256=None):
-    ref = evidence_reference(source, record.get('id'), retention, digest(record),
-                             published_at=record.get('date'), captured_at=captured_at,
-                             original_sha256=original_sha256)
-    return {'reference': ref, 'record': record}
 
 
 def case_history(observations, *, published_by=None, known_by=None, reviews=()):
@@ -215,7 +211,8 @@ def _evidence_manifest(packet):
     }
 
 
-def offline_bundle(packet, brief: str | None = None, *, require_institutional_valid: bool = True):
+def offline_bundle(packet, brief: str | None = None, *, require_institutional_valid: bool = True,
+                   watch_provenance=None):
     """Package a verified replay and optional canonical brief.
 
     A brief and completed verification enable receipt issuance. A diagnostic
@@ -228,13 +225,17 @@ def offline_bundle(packet, brief: str | None = None, *, require_institutional_va
         raise PopulationError('Financial population or accounting invariant failed')
     if require_institutional_valid:
         require_economic_eligibility(linkage)
+    if watch_provenance is not None and (brief is None or not require_institutional_valid):
+        raise ValueError('Watch provenance requires an institutional brief and receipt')
 
     case_json = json.dumps(packet_with_assessment, indent=2, ensure_ascii=False, allow_nan=False)
+    manifest_json = None if watch_provenance is None else canonical(watch_provenance)
     receipt = None
     if brief is not None:
         brief_result = _verify_canonical_brief(brief, packet_with_assessment, RENDERER_VERSION, linkage)
         if require_institutional_valid:
-            draft = _receipt_fields(packet_with_assessment, checksum, brief, linkage, brief_result)
+            draft = _receipt_fields(packet_with_assessment, checksum, brief, linkage, brief_result,
+                                    watch_provenance=watch_provenance)
             # Validate the exact artifact inputs. Reload the outgoing data and
             # recompute both replay and assessment independently of the draft.
             outgoing_packet = _read_json_object(case_json, 'case.json')
@@ -246,6 +247,8 @@ def offline_bundle(packet, brief: str | None = None, *, require_institutional_va
             current = assess_linkage(outgoing_packet)
             verdict = _complete_verification(
                 outgoing_packet, replayed, outgoing_brief, outgoing_receipt, current, checks, issuing=True,
+                watch_provenance=(None if manifest_json is None else
+                                  _read_json_object(manifest_json, WATCH_PROVENANCE_FILENAME)),
             )
             draft['institutional_verification'] = verdict
             receipt = json.dumps(draft, indent=2, allow_nan=False)
@@ -258,6 +261,8 @@ def offline_bundle(packet, brief: str | None = None, *, require_institutional_va
             archive.writestr('CASE_PACKET.md', brief)
             if receipt is not None:
                 archive.writestr('brief_verification.json', receipt)
+        if manifest_json is not None:
+            archive.writestr(WATCH_PROVENANCE_FILENAME, manifest_json)
         archive.writestr(
             'README.txt',
             'For evidence replay, run python3 case_history.py case.json and compare the printed digest with case.sha256.\n'
@@ -265,7 +270,12 @@ def offline_bundle(packet, brief: str | None = None, *, require_institutional_va
             'with --institutional. This requires a verified brief and an institutional receipt.\n'
             'Keep a separately trusted copy of the digest to detect replacement of the entire bundle.\n',
         )
-        for name in ('case_history.py', 'award_finance.py', 'evidence_reference.py', 'watch_identity.py', 'watch_journal.py', 'brief_verify.py', 'linkage_assessment.py', 'monetary.py', 'economic_state.py', 'financial_observation.py'):
+        for name in (
+            'case_history.py', 'award_finance.py', 'evidence_reference.py', 'watch_identity.py',
+            'watch_journal.py', 'brief_verify.py', 'linkage_assessment.py', 'monetary.py',
+            'economic_state.py', 'financial_observation.py', 'watch_provenance.py',
+            'watch_capture.py', 'watch_projection.py',
+        ):
             archive.write(Path(__file__).with_name(name), name)
     return output.getvalue()
 
@@ -285,11 +295,11 @@ def _receipt_profile(packet, receipt):
     return assessment_version
 
 
-def _receipt_fields(packet, checksum, brief, assessment, brief_result):
+def _receipt_fields(packet, checksum, brief, assessment, brief_result, *, watch_provenance=None):
     version = assessment['assessment_version']
     schema, receipt_version = ((RECEIPT_SCHEMA, RECEIPT_VERSION) if version == ASSESSMENT_VERSION
                                else LEGACY_RECEIPT_PROFILE)
-    return {
+    fields = {
         'receipt_schema': schema,
         'receipt_version': receipt_version,
         'case_schema': SCHEMA,
@@ -309,6 +319,12 @@ def _receipt_fields(packet, checksum, brief, assessment, brief_result):
         'errors': brief_result.errors,
         'warnings': brief_result.warnings,
     }
+    if watch_provenance is not None:
+        if version != ASSESSMENT_VERSION or watch_provenance.get('schema') != WATCH_PROVENANCE_SCHEMA:
+            raise ValueError('Unsupported Watch provenance profile')
+        fields['receipt_version'] = WATCH_RECEIPT_VERSION
+        fields['watch_provenance_sha256'] = digest(watch_provenance)
+    return fields
 
 
 def _check_receipt_field(receipt, key, expected):
@@ -420,7 +436,8 @@ def _verify_canonical_brief(brief, packet, renderer, assessment):
     return result
 
 
-def _complete_verification(packet, checksum, brief, receipt, current, checks, *, issuing=False):
+def _complete_verification(packet, checksum, brief, receipt, current, checks, *, issuing=False,
+                           watch_provenance=None):
     # Hash the deterministic assessment. The artifact-specific verdict is
     # carried by the receipt after the underlying bindings have been checked.
     assessment = checks.run('assessment_consistent', _verify_assessment, packet, receipt, current)
@@ -428,7 +445,9 @@ def _complete_verification(packet, checksum, brief, receipt, current, checks, *,
     result = checks.run(
         'brief_valid', _verify_canonical_brief, brief, packet, ARCHIVE_PROFILES[version][0], assessment,
     )
-    expected = _receipt_fields(packet, checksum, brief, assessment, result)
+    if receipt.get('receipt_version') == WATCH_RECEIPT_VERSION and watch_provenance is None:
+        raise ValueError(f'{WATCH_PROVENANCE_FILENAME} required by the receipt')
+    expected = _receipt_fields(packet, checksum, brief, assessment, result, watch_provenance=watch_provenance)
     has_verdict = version == ASSESSMENT_VERSION and not issuing
     checks.run('receipt_valid', _verify_receipt, receipt, expected, expects_verdict=has_verdict)
 
@@ -440,11 +459,12 @@ def _complete_verification(packet, checksum, brief, receipt, current, checks, *,
     return verdict
 
 
-def _verify_archive(path, *, institutional, require_brief):
+def _verify_archive(path, *, institutional, require_brief, trusted_watch=None):
     with zipfile.ZipFile(path) as archive:
         entries = {}
         for member in archive.infolist():
-            if member.filename in ('case.json', 'case.sha256', 'CASE_PACKET.md', 'brief_verification.json'):
+            if member.filename in ('case.json', 'case.sha256', 'CASE_PACKET.md', 'brief_verification.json',
+                                    WATCH_PROVENANCE_FILENAME):
                 if member.filename in entries:
                     raise ValueError(f'Bundle has duplicate member {member.filename}')
                 entries[member.filename] = member
@@ -475,7 +495,20 @@ def _verify_archive(path, *, institutional, require_brief):
             receipt = _read_json_object(archive.read(entries['brief_verification.json']),
                                         'brief_verification.json')
             if institutional:
-                _complete_verification(packet, checksum, brief, receipt, current, checks)
+                manifest = None
+                if WATCH_PROVENANCE_FILENAME in entries:
+                    manifest = _read_json_object(archive.read(entries[WATCH_PROVENANCE_FILENAME]),
+                                                 WATCH_PROVENANCE_FILENAME)
+                _complete_verification(packet, checksum, brief, receipt, current, checks, watch_provenance=manifest)
+                if trusted_watch is not None:
+                    if manifest is None:
+                        raise ValueError(f'{WATCH_PROVENANCE_FILENAME} required for trusted Watch verification')
+                    from watch_provenance import verify_manifest
+
+                    verify_manifest(packet, manifest, *trusted_watch)
+                    print(f'Watch provenance verified at trusted journal head {manifest["journal_head"]}')
+                else:
+                    print('Watch provenance: UNVERIFIED')
                 print('Brief verified: True')
                 print('All institutional verification checks passed')
                 return
@@ -504,11 +537,19 @@ def main():
     parser.add_argument('packet', type=Path)
     parser.add_argument('--require-brief', action='store_true', help='Require a verified brief in the bundle')
     parser.add_argument('--institutional', action='store_true', help='Verify institutional approval and receipt integrity')
+    parser.add_argument('--trusted-watch-journal', type=Path, help='Use a separately trusted Watch journal')
+    parser.add_argument('--trusted-watch-head', help='SHA-256 checkpoint obtained independently of the ZIP')
     args = parser.parse_args()
+    trusted_watch = None
+    if args.trusted_watch_journal is not None or args.trusted_watch_head is not None:
+        if args.trusted_watch_journal is None or args.trusted_watch_head is None or not args.institutional:
+            parser.error('Watch provenance requires --institutional, --trusted-watch-journal and --trusted-watch-head')
+        trusted_watch = (args.trusted_watch_journal, args.trusted_watch_head)
 
     try:
         if args.packet.suffix == '.zip':
-            _verify_archive(args.packet, institutional=args.institutional, require_brief=args.require_brief)
+            _verify_archive(args.packet, institutional=args.institutional, require_brief=args.require_brief,
+                            trusted_watch=trusted_watch)
         elif args.require_brief or args.institutional:
             print('ERROR: --require-brief/--institutional requires a bundle (ZIP file) containing a verified brief. '
                   'Bare case.json is not supported for institutional review.', file=sys.stderr)

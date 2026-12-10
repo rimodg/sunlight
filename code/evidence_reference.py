@@ -6,11 +6,22 @@ from watch_identity import digest
 from watch_journal import utc
 
 
+WATCH_PROVENANCE_SCHEMA = "sunlight.watch-provenance.v1"
+WATCH_PROVENANCE_FILENAME = "watch_provenance.json"
+
+
 def evidence_reference(source, identifier, retention, retained_sha256, *, original_sha256=None,
                        published_at=None, captured_at=None):
     return {'schema': 'sunlight.evidence-reference.v1', 'source': source, 'identifier': identifier,
             'retention': retention, 'retained_sha256': retained_sha256, 'original_sha256': original_sha256,
             'published_at': published_at, 'captured_at': captured_at}
+
+
+def observation(source, record, captured_at, *, retention='canonical_record', original_sha256=None):
+    ref = evidence_reference(source, record.get('id'), retention, digest(record),
+                             published_at=record.get('date'), captured_at=captured_at,
+                             original_sha256=original_sha256)
+    return {'reference': ref, 'record': record}
 
 
 def select_evidence(observations, *, published_by=None, known_by=None, select_recaptures=True):

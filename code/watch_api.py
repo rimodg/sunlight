@@ -17,7 +17,7 @@ router = APIRouter(prefix="/watch-engine", tags=["Organizational watch ledger"])
 
 
 @contextmanager
-def opened():
+def opened(*, strict_encoding=False):
     data = os.environ.get("SUNLIGHT_WATCH_DATA_DIR")
     if not data:
         raise HTTPException(503, "Watch journal not configured. No observations claimed.")
@@ -30,7 +30,7 @@ def opened():
     journal = Journal(folder / "journal.sqlite3", readonly=True)
     try:
         journal.db.execute("BEGIN")
-        journal.verify()
+        journal.verify(strict_encoding=strict_encoding)
         yield journal
     except ValueError:
         raise HTTPException(503, "Watch journal integrity check failed")
@@ -44,33 +44,39 @@ def latest(journal):
 
 
 @router.get("/cases/history")
-def watch_case_history(source: str, ocid: str, published_by: str | None = None, known_by: str | None = None):
-    from case_history import case_history, observation, verify_packet
+def watch_case_history(source: str, ocid: str, published_by: str | None = None,
+                       known_by: str | None = None, download: bool = False):
+    from brief_verify import render_canonical_brief
+    from case_history import case_history, offline_bundle, verify_packet
+    from financial_observation import PopulationError
+    from linkage_assessment import InstitutionalVerificationError
     from watch_journal import utc
+    from watch_provenance import WatchProvenanceError, build_manifest, case_observations
     try:
         for limit in (published_by, known_by):
             if limit is not None:
                 utc(limit)
     except ValueError as exc:
         raise HTTPException(422, "Invalid cutoff timestamp") from exc
-    with opened() as journal:
-        evidence = []
-        for event in journal.events(as_of=known_by, kind="observations"):
-            payload = event["payload"]
-            if payload["source_policy"]["id"] != source:
-                continue
-            capture = journal.capture(payload["capture"])
-            for row in payload["records"]:
-                if row["category"] == "procurement" and row["key"] == ocid:
-                    evidence.append(observation(source, row["record"], event["at"],
-                        retention="organizational_projection", original_sha256=capture["sha256"]))
+    with opened(strict_encoding=download) as journal:
+        evidence = case_observations(journal, source, ocid, known_by=known_by)
         if not evidence:
             raise HTTPException(404, "No captured releases for this case")
         packet = case_history(evidence, published_by=published_by, known_by=known_by)
-        
-        # Verify the packet can be replayed identically (regression test for fabricated cases)
+        if download:
+            try:
+                provenance = build_manifest(journal, packet, source, ocid, head=journal.head())
+                bundle = offline_bundle(packet, render_canonical_brief(packet), watch_provenance=provenance)
+            except WatchProvenanceError as exc:
+                raise HTTPException(422, detail={"code": "watch_provenance_unavailable", "message": str(exc)}) from exc
+            except PopulationError as exc:
+                raise HTTPException(422, detail={"code": "financial_population_invalid"}) from exc
+            except InstitutionalVerificationError as exc:
+                raise HTTPException(422, detail={"code": "institutional_verification_failed",
+                                                "conditions": exc.failed_conditions}) from exc
+            return Response(bundle, media_type="application/zip",
+                            headers={"Content-Disposition": 'attachment; filename="sunlight-watch-case.zip"'})
         verify_packet(packet)
-        
         return packet
 
 
