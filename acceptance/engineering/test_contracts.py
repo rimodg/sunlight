@@ -1226,3 +1226,43 @@ def test_trusted_watch_head_rejects_changed_journal_number(tmp_path, monkeypatch
     refused = review_with_provenance(path, journal_path, head)
     assert refused.returncode != 0
     assert "canonical" in refused.stdout.lower() and "provenance verified" not in refused.stdout.lower()
+
+
+def test_uk_watch_retains_explicit_financial_clears_and_status(tmp_path, monkeypatch):
+    for adapter in UK_WATCH_ENDPOINTS:
+        client, source, original, _, _, journal_path, _ = provenance_fixture(
+            tmp_path / adapter, monkeypatch, adapter,
+        )
+        correction = dict(
+            original, id="r2", date=date(3),
+            awards=[{"id": "A", "status": "cancelled", "value": None}],
+            contracts=[{"id": "X", "awardID": None, "value": {"amount": None}}],
+        )
+        journal = Journal(journal_path)
+        try:
+            capture_watch_page(journal, source, [correction], date(4))
+            head = journal.verify()
+        finally:
+            journal.close()
+        params = {"source": source["id"], "ocid": original["ocid"]}
+        earlier = client.get("/watch-engine/cases/history", params=dict(params, known_by=date(2)))
+        assert earlier.status_code == 200
+        assert assess_linkage(earlier.json())["coverage"]["raw_award_values"] == {"GBP": "120"}
+        latest = client.get("/watch-engine/cases/history", params=params)
+        assert latest.status_code == 200
+        packet = latest.json()
+        retained = packet["observations"][-1]["record"]
+        assert retained["awards"] == [{"id": "A", "status": "cancelled", "value": None}]
+        assessment = assess_linkage(packet)
+        coverage = assessment["coverage"]
+        assert coverage["raw_award_values"] == {}
+        if adapter == "central_platform":
+            assert retained["contracts"] == [{"id": "X", "awardID": None, "value": {"amount": None}}]
+            assert coverage["raw_contract_values"] == {}
+            assert coverage["contracts_with_unknown_value"] == 1
+            assert coverage["linked_contract_count"] == 0
+        response = watch_download(client, source, original)
+        assert response.status_code == 200
+        bundle = tmp_path / f"{adapter}-clear.zip"
+        bundle.write_bytes(response.content)
+        assert review_with_provenance(bundle, journal_path, head).returncode == 0

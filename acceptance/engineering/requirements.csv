@@ -45,3 +45,4 @@ PROV-04,watch_api.watch_case_history,test_watch_provenance_refuses_an_unreviewed
 PROV-05,case_history._verify_archive,test_trusted_watch_provenance_replays_the_entire_selected_case,Refuse a consistently repackaged case that omits an in-window release or cites a checkpoint before the source receipt
 PROV-06,watch_api.watch_case_history,test_watch_provenance_checks_projection_population,Refuse provenance when Watch capture retains a release that its observations leave out
 PROV-07,case_history._verify_archive,test_trusted_watch_head_rejects_changed_journal_number,Refuse a modified stored journal amount that would round back to its original digest
+WATCH-03,watch_api.watch_case_history,test_uk_watch_retains_explicit_financial_clears_and_status,Preserve publication-declared award cancellation and financial nulls in UK Watch replay and provenance
