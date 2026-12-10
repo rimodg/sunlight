@@ -1192,3 +1192,37 @@ def test_watch_provenance_checks_projection_population(tmp_path, monkeypatch):
     assert refused.status_code == 422
     assert refused.json()["detail"]["code"] == "watch_provenance_unavailable"
     assert "projection population" in refused.json()["detail"]["message"]
+
+
+def test_trusted_watch_head_rejects_changed_journal_number(tmp_path, monkeypatch):
+    journal_dir = tmp_path / "watch"
+    journal_dir.mkdir()
+    monkeypatch.setenv("SUNLIGHT_WATCH_DATA_DIR", str(journal_dir))
+    source = {
+        "id": "central_platform", "adapter": "central_platform", "url": UK_WATCH_ENDPOINTS["central_platform"],
+        "interval_seconds": 60, "organisation_only_reviewed": True, "profile": None,
+    }
+    record = release(1, [contract(731.0, "X")])["record"]
+    journal_path = journal_dir / "journal.sqlite3"
+    journal = Journal(journal_path)
+    try:
+        capture_watch_page(journal, source, [record], date(2))
+        head = journal.verify()
+        client = TestClient(app, raise_server_exceptions=False)
+        bundle = watch_download(client, source, record)
+        assert bundle.status_code == 200
+        path = tmp_path / "original.zip"
+        path.write_bytes(bundle.content)
+        assert review_with_provenance(path, journal_path, head).returncode == 0
+        with journal.db:
+            journal.db.execute("DROP TRIGGER watch_no_update")
+            changed = journal.db.execute(
+                "UPDATE watch_events SET payload=replace(payload, ?, ?) WHERE instr(payload, ?) > 0",
+                ('"amount":731.0,', '"amount":731.000000000000001,', '"amount":731.0,'),
+            )
+            assert changed.rowcount >= 2 and journal.head() == head
+    finally:
+        journal.close()
+    refused = review_with_provenance(path, journal_path, head)
+    assert refused.returncode != 0
+    assert "canonical" in refused.stdout.lower() and "provenance verified" not in refused.stdout.lower()
