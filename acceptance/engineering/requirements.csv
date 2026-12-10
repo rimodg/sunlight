@@ -42,3 +42,5 @@ PROV-01,watch_api.watch_case_history,test_uk_watch_download_proves_selected_capt
 PROV-02,case_history._verify_archive,test_trusted_watch_provenance_rejects_wrong_head_and_changed_source_locator,Refuse provenance when the trusted head is wrong or a selected source record locator has been altered
 PROV-03,case_history._verify_archive,test_caller_source_label_cannot_claim_watch_provenance,Keep caller supplied case replay available and require Watch capture evidence for provenance even when the caller uses a UK source label
 PROV-04,watch_api.watch_case_history,test_watch_provenance_refuses_an_unreviewed_publisher_endpoint,Refuse UK provenance export for a Watch capture from an unreviewed HTTPS endpoint
+PROV-05,case_history._verify_archive,test_trusted_watch_provenance_replays_the_entire_selected_case,Refuse a consistently repackaged case that omits an in-window release or cites a checkpoint before the source receipt
+PROV-06,watch_api.watch_case_history,test_watch_provenance_checks_projection_population,Refuse provenance when Watch capture retains a release that its observations leave out

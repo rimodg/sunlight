@@ -1124,3 +1124,71 @@ def test_watch_provenance_refuses_an_unreviewed_publisher_endpoint(tmp_path, mon
     assert refused.status_code in {422, 503}
     assert refused.headers["content-type"].startswith("application/json")
     assert "provenance" in refused.text.lower()
+
+
+def test_trusted_watch_provenance_replays_the_entire_selected_case(tmp_path, monkeypatch):
+    client, source, first, _, _, journal_path, _ = provenance_fixture(tmp_path / "watch", monkeypatch)
+    second = dict(first, id="r2", date=date(3), awards=[award(140)], contracts=[contract(140, "X")])
+    journal = Journal(journal_path)
+    try:
+        capture_watch_page(journal, source, [second], date(4))
+        head = journal.verify()
+        before_receipt = journal.events(kind="observations")[-1]["hash"]
+    finally:
+        journal.close()
+
+    response = watch_download(client, source, first)
+    assert response.status_code == 200
+    with zipfile.ZipFile(io.BytesIO(response.content)) as original:
+        packet = json.loads(original.read("case.json"))
+        manifest = json.loads(original.read("watch_provenance.json"))
+        receipt = json.loads(original.read("brief_verification.json"))
+    assert receipt["receipt_version"] == "2.1" and receipt["watch_provenance_sha256"] == digest(manifest)
+    assert len(packet["observations"]) == 2
+    control = tmp_path / "entire-case.zip"
+    control.write_bytes(response.content)
+    assert review_with_provenance(control, journal_path, head).returncode == 0
+
+    older = case_history(packet["observations"][:1])
+    shortened = dict(manifest, observations=manifest["observations"][:1])
+    early = dict(manifest, journal_head=before_receipt)
+    complaints = (
+        (older, shortened, head, "case selection"),
+        (packet, early, before_receipt, "successful source receipt"),
+    )
+    for index, (case, provenance, checkpoint, expected) in enumerate(complaints):
+        edited = tmp_path / f"repackaged-{index}.zip"
+        edited.write_bytes(offline_bundle(case, render_canonical_brief(case), watch_provenance=provenance))
+        ordinary = trusted_review(edited, "--institutional")
+        assert ordinary.returncode == 0 and "Watch provenance: UNVERIFIED" in ordinary.stdout
+        refused = review_with_provenance(edited, journal_path, checkpoint)
+        assert refused.returncode != 0 and expected in refused.stdout
+        assert "All institutional verification checks passed" not in refused.stdout
+
+    earlier_scope = client.get("/watch-engine/cases/history", params={
+        "source": source["id"], "ocid": first["ocid"], "known_by": date(2), "download": "true",
+    })
+    assert earlier_scope.status_code == 200
+    retained = tmp_path / "earlier-scope.zip"
+    retained.write_bytes(earlier_scope.content)
+    assert review_with_provenance(retained, journal_path, head).returncode == 0
+
+
+def test_watch_provenance_checks_projection_population(tmp_path, monkeypatch):
+    client, source, first, _, _, journal_path, _ = provenance_fixture(tmp_path / "watch", monkeypatch)
+    assert watch_download(client, source, first).status_code == 200
+    second = dict(first, id="r2", date=date(3), awards=[award(140)], contracts=[contract(140, "X")])
+    journal = Journal(journal_path)
+    try:
+        with patch("watch_capture.records_from_projection", return_value=([], None)):
+            receipt = capture_watch_page(journal, source, [second], date(4))
+        assert len(journal.capture(receipt["payload"]["capture"])["projection"]["records"]) == 1
+        assert journal.events(kind="observations")[-1]["payload"]["records"] == []
+    finally:
+        journal.close()
+    diagnostic = client.get("/watch-engine/cases/history", params={"source": source["id"], "ocid": first["ocid"]})
+    assert diagnostic.status_code == 200 and len(diagnostic.json()["observations"]) == 1
+    refused = watch_download(client, source, first)
+    assert refused.status_code == 422
+    assert refused.json()["detail"]["code"] == "watch_provenance_unavailable"
+    assert "projection population" in refused.json()["detail"]["message"]
