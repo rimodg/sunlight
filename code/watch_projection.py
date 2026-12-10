@@ -5,17 +5,38 @@ are syntactically constrained, never inferred from names, and still require the
 operator's organizational-scope review. Raw source bytes live only in memory.
 """
 from datetime import datetime
+from dataclasses import dataclass
 import math
 import re
 
 from watch_journal import admit
 
 SCHEMA = "sunlight.organisation-projection.v1"
-VERSIONS = {"contracts_finder": "contracts-finder-organisations.v1",
+VERSIONS = {"contracts_finder": "contracts-finder-organisations.v2",
             "iati_dportal": "dportal-organisations.v1",
-            "central_platform": "central-platform-contract-details.v1"}
+            "central_platform": "central-platform-contract-details.v2"}
+READABLE_VERSIONS = {
+    "contracts_finder": frozenset({VERSIONS["contracts_finder"], "contracts-finder-organisations.v1"}),
+    "central_platform": frozenset({VERSIONS["central_platform"], "central-platform-contract-details.v1"}),
+    "iati_dportal": frozenset({VERSIONS["iati_dportal"]}),
+}
+
+
+@dataclass(frozen=True)
+class NullableFinancialField:
+    """A published null clears a previously supplied accounting field."""
+
+    schema: str | dict
+
+
 IDENTIFIER = {"scheme": "scheme", "id": "identifier"}
 VALUE = {"amount": "amount", "currency": "currency"}
+FINANCIAL_VALUE = NullableFinancialField({
+    "amount": NullableFinancialField("amount"),
+    "currency": NullableFinancialField("currency"),
+})
+AWARD_STATUS = NullableFinancialField("award_status")
+CONTRACT_STATUS = NullableFinancialField("contract_status")
 PERIOD = {"startDate": "date", "endDate": "date"}
 PARTY = {"id": "identifier", "identifier": IDENTIFIER,
          "additionalIdentifiers": [IDENTIFIER]}
@@ -30,7 +51,8 @@ CF_FIELDS = {
                "contractPeriod": PERIOD},
     "parties": [PARTY],
     "awards": [{"id": "identifier", "date": "date", "datePublished": "timestamp",
-                "value": VALUE, "contractPeriod": PERIOD, "suppliers": [PARTY]}],
+                "status": AWARD_STATUS, "value": FINANCIAL_VALUE,
+                "contractPeriod": PERIOD, "suppliers": [PARTY]}],
 }
 IATI_FIELDS = {"aid": "identifier", "reporting_ref": "identifier", "updated_at": "timestamp"}
 
@@ -74,6 +96,10 @@ def scalar(value, kind, path):
             valid = type(value) in (int, float) and math.isfinite(value)
         except OverflowError:
             valid = False
+    elif kind == "award_status":
+        valid = isinstance(value, str) and value in {"pending", "active", "cancelled", "unsuccessful"}
+    elif kind == "contract_status":
+        valid = isinstance(value, str) and value in {"pending", "active", "cancelled", "terminated", "superseded"}
     elif kind == "boolean":
         valid = type(value) is bool
     elif kind == "count":
@@ -87,13 +113,18 @@ def scalar(value, kind, path):
 
 def select_fields(value, schema, path, mapped, gaps):
     """Visit declared keys only. Extra keys and their values are never copied."""
+    if isinstance(schema, NullableFinancialField):
+        if value is None:
+            mapped.append(path)
+            return None
+        schema = schema.schema
     if isinstance(schema, dict):
         if not isinstance(value, dict):
             raise FieldRefusal(path or "/", "invalid_object")
         result = {}
         for key, child in schema.items():
             field = path + "/" + key
-            if key not in value or value[key] is None:
+            if key not in value or (value[key] is None and not isinstance(child, NullableFinancialField)):
                 gaps[field] = "not_supplied_in_record"
             else:
                 result[key] = select_fields(value[key], child, field, mapped, gaps)

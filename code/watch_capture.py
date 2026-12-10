@@ -122,13 +122,16 @@ def party(identifiers, locator):
 def project_page(source, body, *, url=None):
     """Project before admission. Refused rows keep only a fixed reason and path."""
     from watch_projection import SCHEMA, VERSIONS, FieldRefusal, project_record
+    from evidence_reference import unique_evidence_fields
     from monetary import checked_json_number
     from urllib.parse import parse_qs, urlencode, urlunparse
     if len(body) > MAX_BYTES:
         raise ValueError("source_body_too_large")
     adapter = source["adapter"]
-    doc = (json.loads(body, parse_float=checked_json_number) if adapter in {"contracts_finder", "central_platform"}
-           else json.loads(body))
+    if adapter in {"contracts_finder", "central_platform"}:
+        doc = json.loads(body, parse_float=checked_json_number, object_pairs_hook=unique_evidence_fields)
+    else:
+        doc = json.loads(body)
     if not isinstance(doc, dict):
         raise ValueError("source_document_must_be_object")
     key = "releases" if adapter in {"contracts_finder", "central_platform"} else "rows"
@@ -176,10 +179,10 @@ def project_page(source, body, *, url=None):
 
 def records_from_projection(source, projection):
     """Replay retained organizational data, never re-fetch the original body."""
-    from watch_projection import SCHEMA, VERSIONS
+    from watch_projection import READABLE_VERSIONS, SCHEMA
     if projection.get("schema") != SCHEMA or projection.get("adapter") != source["adapter"]:
         raise ValueError("projection_schema")
-    if projection.get("adapter_version") != VERSIONS[source["adapter"]]:
+    if projection.get("adapter_version") not in READABLE_VERSIONS[source["adapter"]]:
         raise ValueError("replay_requires_matching_adapter")
     admit(projection)
     records = []

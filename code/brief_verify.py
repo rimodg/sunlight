@@ -11,7 +11,8 @@ from watch_identity import digest
 from linkage_assessment import assess_linkage, ASSESSMENT_VERSION, FINANCIAL_COVERAGE_VERSION
 
 LEGACY_RENDERER_VERSION = "sunlight.brief-renderer.v1"
-RENDERER_VERSION = "sunlight.brief-renderer.v2"
+ARCHIVED_RENDERER_VERSION = "sunlight.brief-renderer.v2"
+RENDERER_VERSION = "sunlight.brief-renderer.v3"
 
 # Mapping of new linkage assessment enum values to expected text for brief verification
 LINK_STATUS_TO_EXPECTED = {
@@ -732,8 +733,10 @@ def verify_brief(
     assessment_override: dict | None = None,
 ) -> VerificationResult:
     """Verify a human-readable brief against case evidence."""
-    if renderer_version == RENDERER_VERSION:
-        expected, facts = _financial_brief(case_packet, assessment_override)
+    if renderer_version in (ARCHIVED_RENDERER_VERSION, RENDERER_VERSION):
+        expected, facts = _financial_brief(
+            case_packet, assessment_override, literal_source_text=renderer_version == RENDERER_VERSION,
+        )
         if not facts:
             return VerificationResult(False, [], ["Brief contains no verifiable claims"], [])
         if brief_text.strip() != expected.strip():
@@ -969,14 +972,27 @@ def render_canonical_brief(
     assessment_override: dict | None = None,
 ) -> str:
     """Render new financial evidence reports or replay the recorded legacy format."""
-    if renderer_version == RENDERER_VERSION:
-        return _financial_brief(packet, assessment_override)[0]
+    if renderer_version in (ARCHIVED_RENDERER_VERSION, RENDERER_VERSION):
+        return _financial_brief(
+            packet, assessment_override, literal_source_text=renderer_version == RENDERER_VERSION,
+        )[0]
     if renderer_version == LEGACY_RENDERER_VERSION:
         return _render_legacy_brief(packet, assessment_override)
     raise ValueError(f"Unsupported renderer version {renderer_version}")
 
 
-def _financial_brief(packet: dict, assessment: dict | None = None) -> tuple[str, list[Claim]]:
+_DIRECTION_CONTROLS = str.maketrans("", "", "\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e"
+                                   "\u2066\u2067\u2068\u2069")
+
+
+def _literal_source_text(value):
+    text = value.translate(_DIRECTION_CONTROLS)
+    delimiter = "`" * (1 + max(map(len, re.findall(r"`+", text)), default=0))
+    return f"{delimiter} {text} {delimiter}" if text else ""
+
+
+def _financial_brief(packet: dict, assessment: dict | None = None, *,
+                     literal_source_text: bool) -> tuple[str, list[Claim]]:
     """Render financial claims directly from the assessed state and selected evidence."""
     observations = packet.get("observations", [])
     if not observations:
@@ -995,6 +1011,9 @@ def _financial_brief(packet: dict, assessment: dict | None = None) -> tuple[str,
     def text(value):
         return " ".join(value.split()) if isinstance(value, str) else ""
 
+    def display(value):
+        return _literal_source_text(text(value)) if literal_source_text else value
+
     def amounts(values):
         amounts_by_currency = [
             f"{code} {Decimal(amount):,f}"
@@ -1006,7 +1025,7 @@ def _financial_brief(packet: dict, assessment: dict | None = None) -> tuple[str,
 
     first = observations[0]["record"]
     ocid = text(first.get("ocid"))
-    lines.extend([f"**Case ID:** {ocid}", ""])
+    lines.extend([f"**Case ID:** {display(ocid)}", ""])
     add_fact("case_id", ocid, "observations[0].record.ocid")
     for obs in observations:
         record = obs["record"]
@@ -1015,7 +1034,7 @@ def _financial_brief(packet: dict, assessment: dict | None = None) -> tuple[str,
             continue
         title = text(tender.get("title"))
         if title:
-            lines.append(f"**Subject:** Structural verification of {title} ({ocid})")
+            lines.append(f"**Subject:** Structural verification of {display(title)} ({display(ocid)})")
             add_fact("procurement_title", title, "record.tender.title")
             break
 
@@ -1056,7 +1075,7 @@ def _financial_brief(packet: dict, assessment: dict | None = None) -> tuple[str,
             lines.append(f"  - Current {singular} obligations exclude these unidentified rows.")
 
         for conflict in coverage.get("identity_conflicts", {}).get(group, []):
-            lines.append(f"- Conflicting {singular} {text(conflict['id'])}. Current value unresolved.")
+            lines.append(f"- Conflicting {singular} {display(text(conflict['id']))}. Current value unresolved.")
             for candidate in conflict["candidates"]:
                 amount = candidate.get("amount")
                 currency = candidate.get("currency")
@@ -1091,8 +1110,11 @@ def _financial_brief(packet: dict, assessment: dict | None = None) -> tuple[str,
         ref = obs["reference"]
         record = obs["record"]
         identifier = text(ref["identifier"])
-        lines.append(f"- Release **{identifier}** from {text(ref['source'])}. "
-                     f"Published {ref['published_at'] or 'unknown'}, captured {ref['captured_at'] or 'unknown'}. "
+        listed_id = display(identifier) if literal_source_text else f"**{identifier}**"
+        published = display(ref['published_at']) if ref['published_at'] else 'unknown'
+        captured = display(ref['captured_at']) if ref['captured_at'] else 'unknown'
+        lines.append(f"- Release {listed_id} from {display(text(ref['source']))}. "
+                     f"Published {published}, captured {captured}. "
                      f"Retained SHA-256: {ref['retained_sha256']}.")
         add_fact("retained_release", identifier, "observations[*].reference")
         buyer = record.get("buyer") or {}
@@ -1104,17 +1126,18 @@ def _financial_brief(packet: dict, assessment: dict | None = None) -> tuple[str,
                 names.extend(text(supplier.get("name")) for supplier in award.get("suppliers") or []
                              if isinstance(supplier, dict))
         if named := list(dict.fromkeys(name for name in names if name)):
-            lines.append(f"  - Parties named by the publisher: {', '.join(named)}.")
+            lines.append(f"  - Parties named by the publisher: {', '.join(map(display, named))}.")
             add_fact("published_parties", named, "observations[*].record")
         tender = record.get("tender") or {}
         if isinstance(tender, dict):
             if method := text(tender.get("procurementMethod")):
-                label = "Direct award" if method == "direct" else method
+                label = "Direct award" if method == "direct" else display(method)
                 lines.append(f"  - Published procurement method: {label}.")
                 add_fact("procurement_method", method, "observations[*].record.tender.procurementMethod")
             basis = tender.get("legalBasis") or {}
             if isinstance(basis, dict) and text(basis.get("id")):
-                lines.append(f"  - Published legal basis: {text(basis.get('scheme'))} {text(basis['id'])}.")
+                basis_label = f"{text(basis.get('scheme'))} {text(basis['id'])}"
+                lines.append(f"  - Published legal basis: {display(basis_label)}.")
                 add_fact("published_legal_basis", basis["id"], "observations[*].record.tender.legalBasis")
 
     return "\n".join(lines) + "\n", facts

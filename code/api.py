@@ -784,10 +784,14 @@ class CaseHistoryRequest(BaseModel):
 async def _verify_case_amount_tokens(request: Request):
     import json
 
+    from evidence_reference import DuplicateEvidenceField, unique_evidence_fields
     from monetary import RoundedJSONNumber, checked_json_number
 
     try:
-        body = json.loads(await request.body(), parse_float=checked_json_number)
+        body = json.loads(await request.body(), parse_float=checked_json_number,
+                          object_pairs_hook=unique_evidence_fields)
+    except DuplicateEvidenceField as exc:
+        raise HTTPException(422, detail={"code": "duplicate_json_key", "message": str(exc)}) from exc
     except (ArithmeticError, ValueError):
         raise HTTPException(422, "Invalid case history input") from None
     if not isinstance(body, dict) or not isinstance(body.get("observations"), list):

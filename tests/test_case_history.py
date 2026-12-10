@@ -366,8 +366,7 @@ def test_changed_title_rejected():
     # Change only the title on the subject line.
     title = real_observations[0]['record']['tender']['title']
     altered_brief = genuine_brief.replace(
-        f'Structural verification of {title} (ocds-h6vhtk-07912e)',
-        'Structural verification of Purchase of office furniture (ocds-h6vhtk-07912e)'
+        f'` {title} `', '` Purchase of office furniture `', 1
     )
     
     # Verify the change actually took effect
@@ -495,7 +494,7 @@ def test_canonical_renderer_mlpa_case():
     assert '111036-2026' in brief
     assert 'MRC Holland' in brief
     # Note: 'Netherlands' not in source data (no address field for supplier), so not in brief
-    assert 'Published legal basis: UKPGA 2023/54' in brief
+    assert 'Published legal basis: ` UKPGA 2023/54 `' in brief
     assert 'properly justified' not in brief.lower()
     assert '669,612' in brief
     
@@ -1484,7 +1483,7 @@ def test_evidence_distribution_preserves_original_evidence():
         
         # The brief_verification.json documents the renderer version used
         bv = json.loads(Path(tmpdir, 'brief_verification.json').read_text())
-        assert bv['renderer_version'] == 'sunlight.brief-renderer.v2', 'Renderer version documented'
+        assert bv['renderer_version'] == 'sunlight.brief-renderer.v3', 'Renderer version documented'
         assert bv['verified'] == True, 'Brief verification documented'
         
         # The README.txt documents the verification procedure

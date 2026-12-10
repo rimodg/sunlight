@@ -11,11 +11,12 @@ import sys
 
 from award_finance import release_finance
 from evidence_reference import (
-    WATCH_PROVENANCE_FILENAME, WATCH_PROVENANCE_SCHEMA, evidence_order, observation, select_evidence,
+    DuplicateEvidenceField, WATCH_PROVENANCE_FILENAME, WATCH_PROVENANCE_SCHEMA,
+    evidence_order, observation, select_evidence, unique_evidence_fields,
 )
 from watch_identity import canonical, digest
 from watch_journal import utc
-from brief_verify import LEGACY_RENDERER_VERSION, RENDERER_VERSION, verify_brief
+from brief_verify import ARCHIVED_RENDERER_VERSION, LEGACY_RENDERER_VERSION, RENDERER_VERSION, verify_brief
 from linkage_assessment import (
     ARCHIVED_ASSESSMENT_VERSION, ARCHIVED_FINANCIAL_COVERAGE_VERSION, ASSESSMENT_VERSION,
     FINANCIAL_COVERAGE_VERSION, LEGACY_ASSESSMENT_VERSION,
@@ -32,10 +33,11 @@ LEGACY_RECEIPT_PROFILE = ('sunlight.institutional-receipt.v1', '1.0')
 RECEIPT_SCHEMA = 'sunlight.institutional-receipt.v2'
 RECEIPT_VERSION = '2.0'
 WATCH_RECEIPT_VERSION = '2.1'
+QUALIFIED_RECEIPT_VERSION = '2.2'
 ARCHIVE_PROFILES = {
     LEGACY_ASSESSMENT_VERSION: (LEGACY_RENDERER_VERSION, LEGACY_FINANCIAL_COVERAGE_VERSION),
-    ARCHIVED_ASSESSMENT_VERSION: (RENDERER_VERSION, ARCHIVED_FINANCIAL_COVERAGE_VERSION),
-    PHASE1A_ASSESSMENT_VERSION: (RENDERER_VERSION, FINANCIAL_COVERAGE_VERSION),
+    ARCHIVED_ASSESSMENT_VERSION: (ARCHIVED_RENDERER_VERSION, ARCHIVED_FINANCIAL_COVERAGE_VERSION),
+    PHASE1A_ASSESSMENT_VERSION: (ARCHIVED_RENDERER_VERSION, FINANCIAL_COVERAGE_VERSION),
     ASSESSMENT_VERSION: (RENDERER_VERSION, FINANCIAL_COVERAGE_VERSION),
 }
 
@@ -284,19 +286,45 @@ def _receipt_profile(packet, receipt):
     assessment_version = receipt.get('assessment_version')
     renderer_version = receipt.get('renderer_version')
     coverage_version = receipt.get('financial_coverage_version')
-    if renderer_version not in {profile[0] for profile in ARCHIVE_PROFILES.values()}:
+    if renderer_version not in (LEGACY_RENDERER_VERSION, ARCHIVED_RENDERER_VERSION, RENDERER_VERSION):
         raise ValueError(f'unsupported renderer_version: {renderer_version}')
     if assessment_version not in ARCHIVE_PROFILES:
         raise ValueError(f'unsupported assessment_version: {assessment_version}')
     if assessment_version != packet.get('assessment_version'):
         raise ValueError('assessment_version mismatch between packet and receipt')
-    if (renderer_version, coverage_version) != ARCHIVE_PROFILES[assessment_version]:
+    expected_renderer, expected_coverage = ARCHIVE_PROFILES[assessment_version]
+    compatible_renderer = renderer_version == expected_renderer or (
+        assessment_version == ASSESSMENT_VERSION and renderer_version == ARCHIVED_RENDERER_VERSION
+    )
+    if not compatible_renderer or coverage_version != expected_coverage:
         raise ValueError('renderer_version or financial_coverage_version incompatible with assessment_version')
-    return assessment_version
+    return assessment_version, renderer_version
 
 
-def _receipt_fields(packet, checksum, brief, assessment, brief_result, *, watch_provenance=None):
+def _financial_qualification(assessment):
+    coverage = assessment['coverage']
+    unknown_current = {group: coverage[f'{group}_with_unknown_value'] for group in ('awards', 'contracts')}
+    unknown_observed = {
+        group: sum(row['amount'] is None or row['currency'] is None
+                   for row in coverage['observations'][group]['occurrences'])
+        for group in unknown_current
+    }
+    trace_status = assessment['trace_status']
+    if coverage['fully_assessable'] and trace_status != 'INCOMPLETE' and not any(unknown_observed.values()):
+        return None
+    return {
+        'scope': 'selected_evidence',
+        'financial_position': 'QUALIFIED',
+        'trace_status': trace_status,
+        'unknown_current_values': unknown_current,
+        'unknown_observed_values': unknown_observed,
+    }
+
+
+def _receipt_fields(packet, checksum, brief, assessment, brief_result, *, renderer=None, watch_provenance=None):
     version = assessment['assessment_version']
+    default_renderer, coverage_version = ARCHIVE_PROFILES[version]
+    renderer = renderer if renderer is not None else default_renderer
     schema, receipt_version = ((RECEIPT_SCHEMA, RECEIPT_VERSION) if version == ASSESSMENT_VERSION
                                else LEGACY_RECEIPT_PROFILE)
     fields = {
@@ -304,9 +332,9 @@ def _receipt_fields(packet, checksum, brief, assessment, brief_result, *, watch_
         'receipt_version': receipt_version,
         'case_schema': SCHEMA,
         'case_version': SCHEMA.split('.')[-1],
-        'renderer_version': ARCHIVE_PROFILES[version][0],
+        'renderer_version': renderer,
         'assessment_version': version,
-        'financial_coverage_version': ARCHIVE_PROFILES[version][1],
+        'financial_coverage_version': coverage_version,
         'packet_sha256': checksum,
         'assessment_sha256': digest(assessment),
         'brief_sha256': digest(brief),
@@ -324,6 +352,9 @@ def _receipt_fields(packet, checksum, brief, assessment, brief_result, *, watch_
             raise ValueError('Unsupported Watch provenance profile')
         fields['receipt_version'] = WATCH_RECEIPT_VERSION
         fields['watch_provenance_sha256'] = digest(watch_provenance)
+    if renderer == RENDERER_VERSION and (qualification := _financial_qualification(assessment)) is not None:
+        fields['receipt_version'] = QUALIFIED_RECEIPT_VERSION
+        fields['financial_assurance'] = qualification
     return fields
 
 
@@ -375,14 +406,6 @@ class _ExecutedChecks:
 
 
 def _read_json_object(contents, filename):
-    def unique_keys(pairs):
-        result = {}
-        for key, value in pairs:
-            if key in result:
-                raise ValueError(f'{filename} has duplicate JSON key {key!r}')
-            result[key] = value
-        return result
-
     def reject_constant(token):
         raise ValueError(f'{filename} has an invalid JSON number {token}')
 
@@ -395,9 +418,11 @@ def _read_json_object(contents, filename):
             raise ValueError(f'{filename} has a JSON number that loses precision when decoded')
         return number
 
-    result = json.loads(
-        contents, object_pairs_hook=unique_keys, parse_constant=reject_constant, parse_float=verify_number,
-    )
+    try:
+        result = json.loads(contents, object_pairs_hook=unique_evidence_fields,
+                            parse_constant=reject_constant, parse_float=verify_number)
+    except DuplicateEvidenceField as error:
+        raise ValueError(f'{filename} has duplicate JSON keys') from error
     if not isinstance(result, dict):
         raise ValueError(f'{filename} is malformed')
     return result
@@ -420,13 +445,13 @@ def _assessment_for_profile(packet, version, current=None):
 
 
 def _verify_assessment(packet, receipt, current):
-    version = _receipt_profile(packet, receipt)
+    version, renderer = _receipt_profile(packet, receipt)
     assessment = _assessment_for_profile(packet, version, current)
     _check_receipt_field(receipt, 'assessment_sha256', digest(assessment))
     if (version == ARCHIVED_ASSESSMENT_VERSION and
             _financial_position(assessment) != _financial_position(current)):
         raise ValueError('historical_financial_position_changed')
-    return assessment
+    return assessment, renderer
 
 
 def _verify_canonical_brief(brief, packet, renderer, assessment):
@@ -440,14 +465,16 @@ def _complete_verification(packet, checksum, brief, receipt, current, checks, *,
                            watch_provenance=None):
     # Hash the deterministic assessment. The artifact-specific verdict is
     # carried by the receipt after the underlying bindings have been checked.
-    assessment = checks.run('assessment_consistent', _verify_assessment, packet, receipt, current)
+    assessment, renderer = checks.run('assessment_consistent', _verify_assessment, packet, receipt, current)
     version = assessment['assessment_version']
     result = checks.run(
-        'brief_valid', _verify_canonical_brief, brief, packet, ARCHIVE_PROFILES[version][0], assessment,
+        'brief_valid', _verify_canonical_brief, brief, packet, renderer, assessment,
     )
-    if receipt.get('receipt_version') == WATCH_RECEIPT_VERSION and watch_provenance is None:
+    requires_watch = receipt.get('receipt_version') == WATCH_RECEIPT_VERSION or 'watch_provenance_sha256' in receipt
+    if requires_watch and watch_provenance is None:
         raise ValueError(f'{WATCH_PROVENANCE_FILENAME} required by the receipt')
-    expected = _receipt_fields(packet, checksum, brief, assessment, result, watch_provenance=watch_provenance)
+    expected = _receipt_fields(packet, checksum, brief, assessment, result, renderer=renderer,
+                               watch_provenance=watch_provenance)
     has_verdict = version == ASSESSMENT_VERSION and not issuing
     checks.run('receipt_valid', _verify_receipt, receipt, expected, expects_verdict=has_verdict)
 
@@ -510,19 +537,26 @@ def _verify_archive(path, *, institutional, require_brief, trusted_watch=None):
                 else:
                     print('Watch provenance: UNVERIFIED')
                 print('Brief verified: True')
+                if _financial_qualification(current) is not None:
+                    print('Financial assurance: QUALIFIED (selected evidence)')
                 print('All institutional verification checks passed')
                 return
-            version = _receipt_profile(packet, receipt)
+            version, renderer = _receipt_profile(packet, receipt)
         else:
             version = packet.get('assessment_version', ASSESSMENT_VERSION)
             if version not in ARCHIVE_PROFILES:
                 raise ValueError(f'unsupported assessment_version: {version}')
 
-        renderer = ARCHIVE_PROFILES[version][0]
+            renderer = ARCHIVE_PROFILES[version][0]
         assessment = _assessment_for_profile(packet, version)
         brief_result = verify_brief(
             brief, packet, renderer_version=renderer, assessment_override=assessment,
         )
+        if not require_brief and version == ASSESSMENT_VERSION and not brief_result.verified:
+            # Earlier v5 packets did not identify a renderer without a receipt.
+            brief_result = verify_brief(
+                brief, packet, renderer_version=ARCHIVED_RENDERER_VERSION, assessment_override=assessment,
+            )
         print(f'Brief verified: {brief_result.verified}')
         if not brief_result.verified:
             if require_brief:

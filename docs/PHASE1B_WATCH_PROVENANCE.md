@@ -25,7 +25,8 @@ under the organizational data policy.
 
 Request `/watch-engine/cases/history?download=true` with the case's
 `source`, `ocid` and any `published_by` or `known_by` cutoffs.
-Receipt 2.1 binds `watch_provenance.json` to the case. The manifest names
+Receipt 2.1 binds `watch_provenance.json` to the case. A qualified
+case uses receipt 2.2 with the same binding. The manifest names
 the retained record path, capture, observation, request receipt, policy
 and archive checkpoint. It carries page admission counts and the retention
 mode alongside the hashes.
@@ -50,6 +51,11 @@ outside the checkpoint. A missing release, inconsistent projection, missing
 successful request receipt, or mismatched origin prevents approval in this
 mode. Reviewers should compare the declared cutoffs with the period they
 asked to examine.
+
+Both UK adapters now emit v2 projections that preserve explicit financial
+clears and status. For an older v1 projection, provenance applies to the
+fields that version kept. The manifest identifies the version, so the
+reader can distinguish historical retention from current capture behavior.
 
 Ordinary institutional verification continues to check case, brief and
 receipt integrity. That mode reports Watch provenance as unverified.

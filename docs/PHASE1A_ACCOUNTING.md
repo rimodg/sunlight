@@ -8,8 +8,10 @@ and identifies the exact retained locations that supply those fields.
 | Guarantee | Evidence |
 | --- | --- |
 | The publication and knowledge cutoffs apply before recapture selection. A conflicting latest capture at the same instant fails. | TIME-01, TIME-02, TIME-04, TIME-06, TIME-08, WATCH-01 |
+| A publication must carry a nonblank release identifier. Case history and UK Watch refuse evidence JSON with duplicate object keys before retaining it. | OBS-06, WATCH-04 |
 | Observed sums count selected source occurrences. Current sums count eligible, distinct identities. Unidentified or conflicting source rows remain visible with their paths. | OBS-01 through OBS-05, POP-03, POP-04 |
 | An amount, reference or status can come from an earlier release when a later release omits the field. An explicit null clears it. Contradictory changes at the same publication instant remain disputed. | POP-07, TIME-07, TIME-09, TIME-10 |
+| The UK Watch v2 projections preserve explicit clears and award or contract status where the adapter retains those records. Previously retained v1 projections replay as captured. | WATCH-03 |
 | Pending, unsuccessful, cancelled and terminated rows remain observations. Only active records contribute to current totals. A record with no explicit status retains Sunlight's existing active default. | STATE-01, TIME-07 |
 | The source and current monetary sums are exact within the supported range. Missing or malformed denominations cannot be promoted to known currency balances. Intake refuses JSON amount tokens that would change during float retention. | MONEY-01 through MONEY-03, WATCH-02 |
 | The export boundary rejects lost, duplicated, forged, stale and incorrectly classified economic identities. A diagnostic history remains available when the retained evidence itself contains a conflict. | POP-01 through POP-08, ZIP-01, ZIP-02 |

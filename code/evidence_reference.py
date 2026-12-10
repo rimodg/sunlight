@@ -10,6 +10,19 @@ WATCH_PROVENANCE_SCHEMA = "sunlight.watch-provenance.v1"
 WATCH_PROVENANCE_FILENAME = "watch_provenance.json"
 
 
+class DuplicateEvidenceField(ValueError):
+    """A JSON document supplies more than one value for the same property."""
+
+
+def unique_evidence_fields(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise DuplicateEvidenceField("Evidence has a duplicate JSON key")
+        result[key] = value
+    return result
+
+
 def evidence_reference(source, identifier, retention, retained_sha256, *, original_sha256=None,
                        published_at=None, captured_at=None):
     return {'schema': 'sunlight.evidence-reference.v1', 'source': source, 'identifier': identifier,
@@ -36,6 +49,9 @@ def select_evidence(observations, *, published_by=None, known_by=None, select_re
             raise ValueError('Retained evidence mismatch')
         if ref['published_at'] != record.get('date') or ref['identifier'] != record.get('id'):
             raise ValueError('Release metadata mismatch')
+        release_id = ref['identifier']
+        if not isinstance(release_id, str) or not release_id.strip():
+            raise ValueError('A nonblank release identifier is required')
         identity = ref['source'], record['ocid']
         if not all(isinstance(value, str) and value.strip() for value in identity) or (
             scope is not None and scope != identity
@@ -47,7 +63,7 @@ def select_evidence(observations, *, published_by=None, known_by=None, select_re
                for value, limit in zip(clocks, cutoffs)):
             continue
         if select_recaptures:
-            releases[ref['identifier']].append(item)
+            releases[release_id].append(item)
         else:
             timeline[digest(item)] = item
 

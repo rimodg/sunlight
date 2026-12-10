@@ -5,9 +5,12 @@ rule evaluation (procurement method, values, dates, parties, awards).
 Unknown fields and all personal/contact/free-text fields are dropped.
 """
 from watch_journal import admit
-from watch_projection import FieldRefusal, select_fields
+from watch_projection import (
+    AWARD_STATUS, CONTRACT_STATUS, FINANCIAL_VALUE, VERSIONS,
+    FieldRefusal, NullableFinancialField, select_fields,
+)
 
-VERSION = 'central-platform-contract-details.v1'
+VERSION = VERSIONS["central_platform"]
 IDENTIFIER = {"scheme": "scheme", "id": "identifier"}
 VALUE = {"amount": "amount", "currency": "currency"}
 PERIOD = {"startDate": "date", "endDate": "date"}
@@ -25,10 +28,11 @@ FIELDS = {
                "contractPeriod": PERIOD, "legalBasis": {"id": "identifier", "scheme": "scheme"}},
     "parties": [PARTY],
     "awards": [{"id": "identifier", "date": "date", "datePublished": "timestamp",
-                "value": VALUE, "contractPeriod": PERIOD, "suppliers": [PARTY]}],
-    "contracts": [{"id": "identifier", "awardID": "identifier",
+                "status": AWARD_STATUS, "value": FINANCIAL_VALUE,
+                "contractPeriod": PERIOD, "suppliers": [PARTY]}],
+    "contracts": [{"id": "identifier", "awardID": NullableFinancialField("identifier"),
                    "dateSigned": "timestamp", "aboveThreshold": "boolean",
-                   "value": VALUE, "status": "string",
+                   "value": FINANCIAL_VALUE, "status": CONTRACT_STATUS,
                    "documents": [{"id": "identifier", "datePublished": "timestamp",
                                   "documentType": "string", "description": "string"}]}],
 }

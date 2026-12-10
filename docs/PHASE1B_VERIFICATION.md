@@ -16,7 +16,10 @@ At assessment time, the artifact checks are unexecuted.
 | Receipt | The receipt binds the packet, assessment, brief, selected evidence, cutoffs and recomputed claim results. |
 
 Institutional approval requires economic eligibility and a pass for every
-check. Receipt 2.0 records the completed verdict. The trusted verifier
+check. Receipt 2.0 records the completed verdict. Receipt 2.1 also binds a
+Watch manifest. Receipt 2.2 explicitly scopes qualified financial assurance
+to the selected evidence and records the missing-value counts and trace status.
+The trusted verifier
 computes that verdict from the archive and compares it with the recorded
 one. A replay download without a brief carries only the evidence packet
 and checksum as verification inputs.
@@ -32,9 +35,12 @@ checking a brief when present. The `--require-brief` mode requires a brief
 and its receipt metadata and checks the canonical brief with the declared
 profile. Full receipt and verdict checks run in `--institutional` mode.
 
-Current assessment v5 uses receipt 2.0. The verifier reconstructs the
-original assessment for supported v2, v3 and v4 archives using receipt
-1.0, and applies current eligibility. In all supported receipt versions,
+Current assessment v5 uses the brief renderer v3, which displays
+publisher-controlled text literally. The verifier also supports v5
+archives rendered with v2 and reconstructs the original assessment for
+supported v2, v3 and v4 archives using receipt 1.0. It applies current
+eligibility and discloses qualified financial coverage for archived
+receipts as well. In all supported receipt versions,
 verified claim counts, errors and warnings must match the verifier's
 results. Input decoding refuses ambiguous duplicate archive members,
 duplicate JSON keys and numeric values that would change during decoding.

@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'code'))
 from watch_capture import checked_url, fetch, policy, project_page
 from watch_journal import admit
+from watch_projection import READABLE_VERSIONS
 from invariant_core import Applicability, Citation, Scope
 from section53 import DatedEvidence, Publication, load_profile, packet
 from custody import rule_version, stamp
@@ -101,7 +102,8 @@ def replay(captured, capture_file=CAPTURE_FILE, rule=None, watcher=None, roster=
         if 'projection' not in page: continue
         projection=page['projection']
         if hashlib.sha256(canonical(projection)).hexdigest()!=page['projection_sha256']: raise ValueError('projection_hash')
-        if projection.get('adapter_version')!='central-platform-contract-details.v1':raise ValueError('adapter_version')
+        if projection.get('adapter_version') not in READABLE_VERSIONS['central_platform']:
+            raise ValueError('adapter_version')
         received+=projection['received_count'];admitted+=len(projection['records']);refused+=len(projection['refusals'])
         for item in projection['records']:
             r=item['record'];ri=item['index'];key=(r['ocid'],r['id']);release_keys.add(key)
