@@ -38,3 +38,7 @@ INV-02,case_history.offline_bundle,test_download_without_brief_is_replay_only,Pr
 INV-03,case_history.offline_bundle,test_institutional_receipt_requires_completed_checks,Bind passed checks and actual verified claims to an institutional receipt
 INV-04,case_history._verify_archive,test_trusted_verifier_rejects_altered_receipt_results,Refuse altered or ambiguously encoded receipt data
 INV-05,case_history._verify_archive,test_trusted_verifier_refuses_hidden_decimal_change,Refuse a case monetary number that changes when decoded even when the receipt and stored checksum are untouched
+PROV-01,watch_api.watch_case_history,test_uk_watch_download_proves_selected_capture_at_trusted_head,Export UK Watch capture links and verify the original selected source rows at an independently pinned journal head after a later recapture
+PROV-02,case_history._verify_archive,test_trusted_watch_provenance_rejects_wrong_head_and_changed_source_locator,Refuse provenance when the trusted head is wrong or a selected source record locator has been altered
+PROV-03,case_history._verify_archive,test_caller_source_label_cannot_claim_watch_provenance,Keep caller supplied case replay available and require Watch capture evidence for provenance even when the caller uses a UK source label
+PROV-04,watch_api.watch_case_history,test_watch_provenance_refuses_an_unreviewed_publisher_endpoint,Refuse UK provenance export for a Watch capture from an unreviewed HTTPS endpoint

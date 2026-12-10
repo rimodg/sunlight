@@ -19,6 +19,7 @@ from case_history import case_history, observation, offline_bundle, verify_packe
 from linkage_assessment import assess_linkage
 from monetary import normalize_monetary
 from watch_capture import frozen_records
+from watch_engine import WatchEngine
 from watch_identity import digest
 from watch_journal import Journal
 
@@ -973,3 +974,153 @@ def test_trusted_verifier_refuses_hidden_decimal_change(tmp_path):
     review = trusted_review(altered, "--institutional")
     assert review.returncode != 0
     assert "precision" in review.stdout and "All institutional verification checks passed" not in review.stdout
+
+
+UK_WATCH_ENDPOINTS = {
+    "contracts_finder": "https://www.contractsfinder.service.gov.uk/Published/Notices/OCDS/Search?limit=100",
+    "central_platform": "https://www.find-tender.service.gov.uk/api/1.0/ocdsReleasePackages?limit=100",
+}
+
+
+def capture_watch_page(journal, source, records, captured_at):
+    body = json.dumps({"version": "1.1", "releases": records}).encode()
+    source_policy = {"schema": "sunlight.watch-source-policy.v2", "sources": [source]}
+
+    def transport(url):
+        assert url == source["url"]
+        return {"status": 200, "body": body}
+
+    WatchEngine(journal, source_policy, transport=transport, clock=lambda: captured_at).tick(examine=False)
+    captured = journal.events(kind="source_receipt")[-1]
+    assert captured["payload"]["outcome"] == "captured" and captured["payload"]["http_status"] == 200
+    return captured
+
+
+def provenance_fixture(folder, monkeypatch, adapter="central_platform", url=None):
+    folder.mkdir()
+    monkeypatch.setenv("SUNLIGHT_WATCH_DATA_DIR", str(folder))
+    journal_path = folder / "journal.sqlite3"
+    src = {
+        "id": adapter, "adapter": adapter, "url": url or UK_WATCH_ENDPOINTS[adapter],
+        "interval_seconds": 60, "organisation_only_reviewed": True, "profile": None,
+    }
+    record = release(1, [contract(120, "X")])["record"]
+    journal = Journal(journal_path)
+    try:
+        receipt = capture_watch_page(journal, src, [record], date(2))
+        capture_id = receipt["payload"]["capture"]
+        head = journal.verify()
+    finally:
+        journal.close()
+    client = TestClient(app, raise_server_exceptions=False)
+    return client, src, record, capture_id, receipt["id"], journal_path, head
+
+
+def watch_download(client, source, record):
+    return client.get("/watch-engine/cases/history", params={
+        "source": source["id"], "ocid": record["ocid"], "download": "true",
+    })
+
+
+def review_with_provenance(path, journal_path, head):
+    return trusted_review(
+        path, "--institutional", "--trusted-watch-journal", str(journal_path),
+        "--trusted-watch-head", head,
+    )
+
+
+def test_uk_watch_download_proves_selected_capture_at_trusted_head(tmp_path, monkeypatch):
+    for adapter in UK_WATCH_ENDPOINTS:
+        client, source, record, capture, receipt, journal_path, head = provenance_fixture(
+            tmp_path / adapter, monkeypatch, adapter,
+        )
+        response = watch_download(client, source, record)
+        assert response.status_code == 200 and response.headers["content-type"] == "application/zip"
+        path = tmp_path / f"{adapter}.zip"
+        path.write_bytes(response.content)
+        with zipfile.ZipFile(path) as archive:
+            assert {"case.json", "CASE_PACKET.md", "brief_verification.json", "watch_provenance.json"} <= set(archive.namelist())
+            manifest = json.loads(archive.read("watch_provenance.json"))
+            packet = json.loads(archive.read("case.json"))
+        assert len(packet["observations"]) == 1 and verify_packet(packet) == digest(packet)
+        assert manifest["schema"] == "sunlight.watch-provenance.v1"
+        assert manifest["source"] == source["id"] and manifest["ocid"] == record["ocid"]
+        assert manifest["journal_head"] == head and len(manifest["observations"]) == 1
+        reference = manifest["observations"][0]
+        assert reference["capture_event"] == capture and reference["source_receipt_event"] == receipt
+        assert reference["observation_sha256"] == digest(packet["observations"][0])
+        assert reference["record_path"] == "/releases/0" and source["url"] in json.dumps(reference)
+        later = Journal(journal_path)
+        try:
+            updated = dict(record, awards=[award(150)])
+            capture_watch_page(later, source, [updated], date(3))
+            assert later.verify() != head
+        finally:
+            later.close()
+        verified = review_with_provenance(path, journal_path, head)
+        assert verified.returncode == 0, verified.stdout + verified.stderr
+        assert "watch" in verified.stdout.lower() and "provenance verified" in verified.stdout.lower()
+
+
+def test_trusted_watch_provenance_rejects_wrong_head_and_changed_source_locator(tmp_path, monkeypatch):
+    client, source, record, _capture, _receipt, journal_path, head = provenance_fixture(tmp_path / "watch", monkeypatch)
+    response = watch_download(client, source, record)
+    assert response.status_code == 200 and response.headers["content-type"] == "application/zip"
+    path = tmp_path / "watch.zip"
+    path.write_bytes(response.content)
+    assert review_with_provenance(path, journal_path, head).returncode == 0
+
+    wrong_head = review_with_provenance(path, journal_path, "f" * 64)
+    assert wrong_head.returncode != 0
+    assert "head" in (wrong_head.stdout + wrong_head.stderr).lower()
+    assert "provenance verified" not in wrong_head.stdout.lower()
+
+    changed = tmp_path / "changed.zip"
+    with zipfile.ZipFile(path) as original, zipfile.ZipFile(changed, "w") as edited:
+        for name in original.namelist():
+            body = original.read(name)
+            if name == "watch_provenance.json":
+                assert b"/releases/0" in body
+                body = body.replace(b"/releases/0", b"/releases/7")
+            edited.writestr(name, body)
+    wrong_locator = review_with_provenance(changed, journal_path, head)
+    assert wrong_locator.returncode != 0
+    assert "provenance" in (wrong_locator.stdout + wrong_locator.stderr).lower()
+    assert "provenance verified" not in wrong_locator.stdout.lower()
+
+
+def test_caller_source_label_cannot_claim_watch_provenance(tmp_path, monkeypatch):
+    client, source, record, _capture, _receipt, journal_path, head = provenance_fixture(tmp_path / "watch", monkeypatch)
+    caller = observation(source["id"], record, date(2))
+    packet = case_history([caller])
+    response = client.post("/cases/history?download=true", json={
+        "source": source["id"], "observations": [{"record": record, "captured_at": date(2)}],
+        "brief": render_canonical_brief(packet),
+    })
+    assert response.status_code == 200 and response.headers["content-type"] == "application/zip"
+    path = tmp_path / "caller.zip"
+    path.write_bytes(response.content)
+    with zipfile.ZipFile(path) as archive:
+        assert "watch_provenance.json" not in archive.namelist()
+    internal = trusted_review(path, "--institutional")
+    assert internal.returncode == 0 and "All institutional verification checks passed" in internal.stdout
+    assert "provenance verified" not in internal.stdout.lower()
+    provenance = review_with_provenance(path, journal_path, head)
+    assert provenance.returncode != 0
+    assert "watch_provenance.json" in (provenance.stdout + provenance.stderr)
+    assert "provenance verified" not in provenance.stdout.lower()
+
+
+def test_watch_provenance_refuses_an_unreviewed_publisher_endpoint(tmp_path, monkeypatch):
+    client, source, record, _capture, _receipt, _journal_path, _head = provenance_fixture(
+        tmp_path / "watch", monkeypatch, "contracts_finder",
+        "https://example.invalid/Published/Notices/OCDS/Search?limit=100",
+    )
+    diagnostic = client.get("/watch-engine/cases/history", params={
+        "source": source["id"], "ocid": record["ocid"],
+    })
+    assert diagnostic.status_code == 200 and verify_packet(diagnostic.json())
+    refused = watch_download(client, source, record)
+    assert refused.status_code in {422, 503}
+    assert refused.headers["content-type"].startswith("application/json")
+    assert "provenance" in refused.text.lower()
